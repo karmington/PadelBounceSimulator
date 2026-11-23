@@ -1,0 +1,15 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Launch PadelBounceSimulator",
+            "type": "coreclr",
+            "request": "launch",
+            "preLaunchTask": "build",
+            "program": "${workspaceFolder}/PadelBounceSimulator/bin/Debug/net9.0-windows/PadelBounceSimulator.dll",
+            "cwd": "${workspaceFolder}/PadelBounceSimulator",
+            "console": "internalConsole",
+            "stopAtEntry": false
+        }
+    ]
+}
