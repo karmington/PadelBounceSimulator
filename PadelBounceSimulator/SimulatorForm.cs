@@ -8,6 +8,7 @@ public class SimulatorForm : Form
 {
     private enum State { Aiming, Flying }
     private enum DragTarget { None, Ball, ArrowHead }
+    private enum AimButton { None, Launch, SpinCounterClockwise, SpinClockwise }
 
     // Layout (pixels). The whole court is scaled to fit the window; see UpdateLayout.
     private const float HudHeight = 125f;        // room for the text lines and preset controls at the top
@@ -80,6 +81,8 @@ public class SimulatorForm : Form
     private DragTarget dragTarget;
     private float restTimer;
     private bool showFinalBall; // shot ended at the bounce limit: keep drawing the ball where it stopped
+    private AimButton hoverAimButton;
+    private int wheelAccumulator;
 
     // Launch parameters
     private float launchX = 2f;           // m from the left glass
@@ -123,6 +126,7 @@ public class SimulatorForm : Form
         Controls.Add(setPresetButton);
 
         UpdateLayout();
+        LoadLastPreset();
         frameTimer.Tick += OnFrame;
         frameTimer.Start();
     }
@@ -213,8 +217,53 @@ public class SimulatorForm : Form
         if (UpdatePresetBoxValidity() is { } preset)
         {
             ApplyPreset(preset);
+            SaveLastPreset();
         }
         ActiveControl = null;
+    }
+
+    // The last applied preset is saved and loaded as the launch on the next start.
+    private static readonly string LastPresetPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "PadelBounceSimulator", "last-launch.json");
+
+    private void SaveLastPreset()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(LastPresetPath)!);
+            File.WriteAllText(LastPresetPath, presetBox.Text.Trim());
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Not being able to remember the preset shouldn't interrupt the simulator.
+        }
+    }
+
+    /// <summary>On startup, applies the last saved preset (if any) and shows it in the box.</summary>
+    private void LoadLastPreset()
+    {
+        string json;
+        try
+        {
+            if (!File.Exists(LastPresetPath))
+            {
+                return;
+            }
+            json = File.ReadAllText(LastPresetPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        settingPresetText = true;
+        presetBox.Text = json;
+        settingPresetText = false;
+        if (UpdatePresetBoxValidity() is { } preset)
+        {
+            ApplyPreset(preset);
+        }
     }
 
     /// <summary>While typing, only show whether the JSON is valid; Set or Enter applies it.</summary>
@@ -232,6 +281,7 @@ public class SimulatorForm : Form
         if (UpdatePresetBoxValidity() is { } preset)
         {
             ApplyPreset(preset);
+            SaveLastPreset();
             ActiveControl = null;
         }
     }
@@ -507,6 +557,11 @@ public class SimulatorForm : Form
     {
         base.OnMouseDown(e);
         ActiveControl = null; // clicking the court takes focus out of the preset box
+        if (e.Button == MouseButtons.Left && HitAimButton(e.Location) is var aimButton && aimButton != AimButton.None)
+        {
+            PressAimButton(aimButton);
+            return;
+        }
         if (e.Button == MouseButtons.Left)
         {
             dragTarget = HitTest(e.Location);
@@ -538,13 +593,28 @@ public class SimulatorForm : Form
             }
         }
 
+        hoverAimButton = dragTarget == DragTarget.None ? HitAimButton(e.Location) : AimButton.None;
         DragTarget hover = dragTarget != DragTarget.None ? dragTarget : HitTest(e.Location);
-        Cursor = hover switch
+        Cursor = hoverAimButton != AimButton.None ? Cursors.Hand : hover switch
         {
             DragTarget.Ball => Cursors.SizeAll,
             DragTarget.ArrowHead => Cursors.Cross,
             _ => Cursors.Default,
         };
+    }
+
+    /// <summary>Wheel up = toward topspin, wheel down = toward backspin, one <see cref="SpinStepRpm"/> per notch.</summary>
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        // Touchpads send fractions of a notch (Delta < 120); accumulate until a whole step.
+        wheelAccumulator += e.Delta;
+        int notches = wheelAccumulator / SystemInformation.MouseWheelScrollDelta;
+        if (notches != 0)
+        {
+            wheelAccumulator -= notches * SystemInformation.MouseWheelScrollDelta;
+            launchSpinRpm = Math.Clamp(launchSpinRpm + notches * SpinStepRpm, -MaxSpinRpm, MaxSpinRpm);
+        }
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
@@ -658,6 +728,7 @@ public class SimulatorForm : Form
             if (includeAimUi)
             {
                 DrawSpinLabel(g, c, launchSpinRpm);
+                DrawAimButtons(g);
             }
         }
         else
@@ -945,6 +1016,120 @@ public class SimulatorForm : Form
         g.DrawString(text, smallFont, brush, cx - size.Width / 2f, cy - size.Height / 2f, format);
     }
 
+    /// <summary>Small play button above the launch ball's rpm label; clicking it launches (same as Space).</summary>
+    private RectangleF LaunchButtonRect()
+    {
+        const float width = 26f, height = 18f, gap = 4f;
+        const float labelClearance = 18f; // matches DrawSpinLabel
+        PointF c = ToScreen(launchX, launchY);
+        float bottom = c.Y - labelClearance - hudFont.Height - gap;
+        return new RectangleF(c.X - width / 2f, bottom - height, width, height);
+    }
+
+    /// <summary>The play button with a spin button either side: counter-clockwise on the left, clockwise on the right.</summary>
+    private RectangleF AimButtonRect(AimButton button)
+    {
+        RectangleF play = LaunchButtonRect();
+        const float gap = 4f;
+        float offset = button switch
+        {
+            AimButton.SpinCounterClockwise => -(play.Width + gap),
+            AimButton.SpinClockwise => play.Width + gap,
+            _ => 0f,
+        };
+        play.Offset(offset, 0f);
+        return play;
+    }
+
+    private AimButton HitAimButton(Point p)
+    {
+        if (state != State.Aiming)
+        {
+            return AimButton.None;
+        }
+        foreach (AimButton b in new[] { AimButton.Launch, AimButton.SpinCounterClockwise, AimButton.SpinClockwise })
+        {
+            if (AimButtonRect(b).Contains(p))
+            {
+                return b;
+            }
+        }
+        return AimButton.None;
+    }
+
+    private void PressAimButton(AimButton button)
+    {
+        switch (button)
+        {
+            case AimButton.Launch:
+                hoverAimButton = AimButton.None;
+                Launch();
+                break;
+            case AimButton.SpinClockwise:
+            case AimButton.SpinCounterClockwise:
+                launchSpinRpm = Math.Clamp(launchSpinRpm + SpinStepRpmFor(button), -MaxSpinRpm, MaxSpinRpm);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// rpm change (topspin positive) for a spin button. Clockwise is topspin for a ball travelling right
+    /// and backspin for one travelling left.
+    /// </summary>
+    private float SpinStepRpmFor(AimButton button)
+    {
+        bool travellingRight = MathF.Cos(launchAngle * MathF.PI / 180f) >= 0f;
+        bool clockwise = button == AimButton.SpinClockwise;
+        return clockwise == travellingRight ? SpinStepRpm : -SpinStepRpm;
+    }
+
+    private void DrawAimButtons(Graphics g)
+    {
+        DrawLaunchButton(g);
+        foreach (AimButton b in new[] { AimButton.SpinCounterClockwise, AimButton.SpinClockwise })
+        {
+            RectangleF r = AimButtonRect(b);
+            DrawAimButtonFrame(g, r, hoverAimButton == b);
+
+            // Curved arrow in the button's rotation direction, coloured by the spin it adds.
+            const float radius = 5f;
+            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
+            bool clockwise = b == AimButton.SpinClockwise;
+            float sweep = clockwise ? 260f : -260f; // GDI+ sweeps are clockwise-positive
+            float start = 270f - sweep / 2f;
+            using var pen = new Pen(SpinStepRpmFor(b) > 0f ? Color.Orange : Color.Cyan, 1.5f);
+            pen.CustomEndCap = new AdjustableArrowCap(3f, 3f);
+            g.DrawArc(pen, cx - radius, cy - radius, radius * 2f, radius * 2f, start, sweep);
+        }
+    }
+
+    private static void DrawAimButtonFrame(Graphics g, RectangleF r, bool hover)
+    {
+        using (var fill = new SolidBrush(hover ? Color.FromArgb(70, 110, 70) : Color.FromArgb(45, 45, 45)))
+        {
+            g.FillRectangle(fill, r);
+        }
+        using var border = new Pen(hover ? Color.LightGreen : Color.FromArgb(140, 140, 140), 1f);
+        g.DrawRectangle(border, r.X, r.Y, r.Width, r.Height);
+    }
+
+    private void DrawLaunchButton(Graphics g)
+    {
+        RectangleF r = LaunchButtonRect();
+        DrawAimButtonFrame(g, r, hoverAimButton == AimButton.Launch);
+
+        // Right-facing triangle, centred.
+        float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
+        const float h = 5f; // half height of the triangle
+        PointF[] triangle =
+        [
+            new(cx - h * 0.8f, cy - h),
+            new(cx - h * 0.8f, cy + h),
+            new(cx + h * 1.0f, cy),
+        ];
+        g.FillPolygon(Brushes.White, triangle);
+    }
+
     /// <summary>Spin in rpm centred above the ball, clear of the spin arrow, coloured like it.</summary>
     private void DrawSpinLabel(Graphics g, PointF c, float rpm)
     {
@@ -960,7 +1145,7 @@ public class SimulatorForm : Form
     {
         var lines = new List<string>
         {
-            $"Launch  speed {launchSpeed,4:0.#} m/s [Up/Down]   angle {launchAngle,4:0} deg [Left/Right]   spin {SpinLabel(launchSpinRpm)} [Q/E]",
+            $"Launch  speed {launchSpeed,4:0.#} m/s [Up/Down]   angle {launchAngle,4:0} deg [Left/Right]   spin {SpinLabel(launchSpinRpm)} [Q/E, wheel]",
         };
 
         if (state == State.Aiming)
