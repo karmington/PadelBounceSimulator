@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+
+  <!--
+    Browser build: the desktop app's BallSimulation.cs (Box2D.NET) compiled to WebAssembly,
+    driven by a canvas front end in wwwroot/. build-web.ps1 (repo root) publishes it and
+    zips it to publish/PadelBounceSimulator-web.zip.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>PadelBounceSimulator</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Static hosts like itch.io serve the plain files; skip the .br/.gz copies. -->
+    <CompressionEnabled>false</CompressionEnabled>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Same physics as the desktop app. -->
+    <Compile Include="..\PadelBounceSimulator\BallSimulation.cs" Link="BallSimulation.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Box2D.NET" Version="3.1.654" />
+  </ItemGroup>
+
+</Project>

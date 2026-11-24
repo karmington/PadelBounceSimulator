@@ -60,3 +60,23 @@ dotnet run --project PadelBounceSimulator
 ```
 
 In VS Code, press F5 (launch and build configurations are in `.vscode/`).
+
+### Sharing a build
+
+```
+dotnet publish PadelBounceSimulator\PadelBounceSimulator.csproj -p:PublishProfile=Friends
+```
+
+This produces a single self-contained `publish\PadelBounceSimulator.exe` (about 50 MB) that runs on 64-bit Windows without .NET installed. The exe is unsigned, so Windows SmartScreen may warn on first run ("More info" → "Run anyway"). Zip it before sending; many chat and mail tools block `.exe` files.
+
+### Web version
+
+`PadelBounceSimulator.Web` runs the same physics in the browser: `BallSimulation.cs` and Box2D.NET compiled to WebAssembly, with the UI ported to an HTML canvas (`wwwroot/app.js`). It has the same controls, and also works with touch.
+
+```
+powershell -ExecutionPolicy Bypass -File build-web.ps1
+```
+
+This creates `publish\PadelBounceSimulator-web.zip` (about 2 MB) with `index.html` at the root, ready for any static web host. On itch.io, make an HTML project, upload the zip and tick "This file will be played in the browser".
+
+The page must be served over HTTP; opening `index.html` straight from disk doesn't work. To try it locally, unzip it and run e.g. `py -m http.server` in that folder, then open http://localhost:8000. The last Set or pasted launch is remembered in the browser's local storage.
