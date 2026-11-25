@@ -49,7 +49,34 @@ public sealed class BallSimulation : IDisposable
     private const float TimeStep = 1f / 600f;
     private const int SubSteps = 4;
 
-    private const ulong GroundMaterial = 1, GlassMaterial = 2, BallMaterial = 3, NetMaterial = 4;
+    private const ulong GroundMaterial = 1, GlassMaterial = 2, BallMaterial = 3, NetMaterial = 4, RacketMaterial = 5;
+
+    // Rackets (play mode). Seen from the side a padel racket is edge-on: a 38 mm slab.
+    // Max length is 45.5 cm; the head is modelled as a capsule, the handle is only drawn.
+    public const float RacketHeadLength = 0.30f;
+    public const float RacketHandleLength = 0.155f;
+    public const float RacketThickness = 0.038f;
+    // The racket is kinematic (infinitely heavy), so this is the "apparent" restitution of a real hand-held
+    // racket (~6x the ball's mass), which loses speed to recoil: ~0.4-0.45 for padel and tennis rackets.
+    public const float RacketApparentRestitution = 0.45f;
+    private const float RacketFriction = 0.5f;
+    // Rackets chase their target pose with this time constant, so fast mouse moves become fast swings.
+    private const float RacketFollowTime = 0.02f;
+    private const float MaxRacketTurnRate = 40f; // rad/s
+
+    private sealed class Racket
+    {
+        public B2BodyId Body;
+        public B2ShapeId Shape;
+        public float TargetX, TargetY, TargetAngle, MaxSpeed;
+        public float FollowTime = RacketFollowTime;
+        // A stroke: the racket was given a velocity and moves freely (ignoring its target), slowing down.
+        public bool Stroking;
+        public float StrokeVx, StrokeVy, StrokeW, StrokeDecay; // m/s, rad/s (counter-clockwise), and the per-step factor
+    }
+
+    private readonly Racket[] rackets = [new(), new()];
+    private bool racketsEnabled;
 
     private readonly B2WorldId world;
     private readonly B2BodyId ball;
@@ -104,6 +131,8 @@ public sealed class BallSimulation : IDisposable
         ballDef.type = B2BodyType.b2_dynamicBody;
         ballDef.position = new B2Vec2(1f * U, 1f * U);
         ballDef.allowFastRotation = true;
+        ballDef.isBullet = true;      // continuous collision against the moving rackets
+        ballDef.enableSleep = false;  // a resting ball must still react when a racket touches it
         ball = b2CreateBody(world, in ballDef);
 
         B2ShapeDef ballShapeDef = b2DefaultShapeDef();
@@ -111,6 +140,7 @@ public sealed class BallSimulation : IDisposable
         ballShapeDef.material.restitution = 1f;
         ballShapeDef.material.rollingResistance = BallRollingResistance;
         ballShapeDef.material.userMaterialId = BallMaterial;
+        ballShapeDef.enableHitEvents = true;
         B2Circle circle = new() { center = new B2Vec2(0f, 0f), radius = BallRadius * U };
         b2CreateCircleShape(ball, in ballShapeDef, in circle);
 
@@ -120,7 +150,184 @@ public sealed class BallSimulation : IDisposable
             mass = BallMass,
             rotationalInertia = InertiaFactor * BallMass * r * r,
         });
+
+        foreach (Racket racket in rackets)
+        {
+            B2BodyDef racketDef = b2DefaultBodyDef();
+            racketDef.type = B2BodyType.b2_kinematicBody;
+            racketDef.position = new B2Vec2(-50f * U, 0f);
+            racket.Body = b2CreateBody(world, in racketDef);
+
+            B2ShapeDef racketShapeDef = b2DefaultShapeDef();
+            racketShapeDef.material.friction = RacketFriction;
+            racketShapeDef.material.restitution = RacketApparentRestitution;
+            racketShapeDef.material.userMaterialId = RacketMaterial;
+            racketShapeDef.enableHitEvents = true;
+            // Along the body's local x axis, so the body angle is the direction the head points.
+            B2Capsule head = new()
+            {
+                center1 = new B2Vec2(-RacketHeadLength / 2f * U, 0f),
+                center2 = new B2Vec2(RacketHeadLength / 2f * U, 0f),
+                radius = RacketThickness / 2f * U,
+            };
+            racket.Shape = b2CreateCapsuleShape(racket.Body, in racketShapeDef, in head);
+            b2Body_Disable(racket.Body);
+        }
     }
+
+    /// <summary>Rackets take part in the simulation only while enabled (play mode).</summary>
+    public bool RacketsEnabled
+    {
+        get => racketsEnabled;
+        set
+        {
+            racketsEnabled = value;
+            foreach (Racket racket in rackets)
+            {
+                if (value) b2Body_Enable(racket.Body);
+                else b2Body_Disable(racket.Body);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Moves racket <paramref name="side"/> (0 = left, 1 = right) straight to a pose: head centre in metres,
+    /// angle in radians of the direction the head points from the handle (pi/2 = upright).
+    /// </summary>
+    public void PlaceRacket(int side, float x, float y, float angle)
+    {
+        Racket racket = rackets[side];
+        b2Body_SetTransform(racket.Body, new B2Vec2(x * U, y * U), b2MakeRot(angle));
+        b2Body_SetLinearVelocity(racket.Body, new B2Vec2(0f, 0f));
+        b2Body_SetAngularVelocity(racket.Body, 0f);
+        (racket.TargetX, racket.TargetY, racket.TargetAngle) = (x, y, angle);
+    }
+
+    /// <summary>
+    /// Pose the racket moves towards during the following steps, at up to <paramref name="maxSpeed"/> m/s.
+    /// Its speed is the remaining distance divided by <paramref name="followTime"/> (s): a longer time makes
+    /// a heavier, laggier racket that needs a longer movement to reach full speed.
+    /// </summary>
+    public void SetRacketTarget(int side, float x, float y, float angle, float maxSpeed, float followTime = RacketFollowTime)
+    {
+        Racket racket = rackets[side];
+        (racket.TargetX, racket.TargetY, racket.TargetAngle, racket.MaxSpeed, racket.FollowTime) = (x, y, angle, maxSpeed, followTime);
+    }
+
+    /// <summary>A racket that isn't solid lets the ball pass through it (used for the AI between swings).</summary>
+    public void SetRacketSolid(int side, bool solid)
+    {
+        B2ShapeId shape = rackets[side].Shape;
+        B2Filter filter = b2Shape_GetFilter(shape);
+        ulong mask = solid ? ulong.MaxValue : 0UL;
+        if (filter.maskBits != mask)
+        {
+            filter.maskBits = mask;
+            b2Shape_SetFilter(shape, in filter);
+        }
+    }
+
+    /// <summary>Head centre (m) and angle (rad) of racket <paramref name="side"/>.</summary>
+    public (float X, float Y, float Angle) GetRacket(int side)
+    {
+        B2BodyId body = rackets[side].Body;
+        B2Vec2 p = b2Body_GetPosition(body);
+        B2Rot q = b2Body_GetRotation(body);
+        return (p.X / U, p.Y / U, b2Rot_GetAngle(in q));
+    }
+
+    /// <summary>
+    /// Gives racket <paramref name="side"/> a velocity (m/s) and a rotation (rad/s, counter-clockwise about the
+    /// head centre), as if struck: it moves freely and both slow down exponentially with time constant
+    /// <paramref name="decayTime"/> (s) until <see cref="EndStroke"/>. The ball gets whatever the collision gives it.
+    /// </summary>
+    public void StartStroke(int side, float vx, float vy, float angularVelocity, float decayTime)
+    {
+        Racket racket = rackets[side];
+        (racket.Stroking, racket.StrokeVx, racket.StrokeVy, racket.StrokeW) = (true, vx, vy, angularVelocity);
+        racket.StrokeDecay = MathF.Exp(-TimeStep / decayTime);
+    }
+
+    /// <summary>Ends a stroke: the racket holds its current pose and follows targets again.</summary>
+    public void EndStroke(int side)
+    {
+        Racket racket = rackets[side];
+        racket.Stroking = false;
+        var (x, y, angle) = GetRacket(side);
+        (racket.TargetX, racket.TargetY, racket.TargetAngle) = (x, y, angle);
+    }
+
+    public bool IsStroking(int side) => rackets[side].Stroking;
+
+    /// <summary>
+    /// Current speed of a stroke (m/s) at the fastest point of the head: the centre's speed plus the rotation's
+    /// speed at the tip. 0 when the racket isn't stroking.
+    /// </summary>
+    public float StrokeSpeed(int side)
+    {
+        Racket racket = rackets[side];
+        if (!racket.Stroking)
+        {
+            return 0f;
+        }
+        return MathF.Sqrt(racket.StrokeVx * racket.StrokeVx + racket.StrokeVy * racket.StrokeVy)
+            + MathF.Abs(racket.StrokeW) * RacketHeadLength / 2f;
+    }
+
+    private void DriveRackets()
+    {
+        foreach (Racket racket in rackets)
+        {
+            if (racket.Stroking)
+            {
+                b2Body_SetLinearVelocity(racket.Body, new B2Vec2(racket.StrokeVx * U, racket.StrokeVy * U));
+                b2Body_SetAngularVelocity(racket.Body, racket.StrokeW);
+                racket.StrokeVx *= racket.StrokeDecay;
+                racket.StrokeVy *= racket.StrokeDecay;
+                racket.StrokeW *= racket.StrokeDecay;
+                continue;
+            }
+            B2Vec2 p = b2Body_GetPosition(racket.Body);
+            float vx = (racket.TargetX * U - p.X) / racket.FollowTime;
+            float vy = (racket.TargetY * U - p.Y) / racket.FollowTime;
+            float speed = MathF.Sqrt(vx * vx + vy * vy);
+            float max = racket.MaxSpeed * U;
+            if (speed > max)
+            {
+                vx *= max / speed;
+                vy *= max / speed;
+            }
+            b2Body_SetLinearVelocity(racket.Body, new B2Vec2(vx, vy));
+
+            B2Rot q = b2Body_GetRotation(racket.Body);
+            float turn = MathF.IEEERemainder(racket.TargetAngle - b2Rot_GetAngle(in q), 2f * MathF.PI);
+            b2Body_SetAngularVelocity(racket.Body, Math.Clamp(turn / RacketFollowTime, -MaxRacketTurnRate, MaxRacketTurnRate));
+        }
+    }
+
+    /// <summary>
+    /// Index of the racket that hit the ball in the last step, or -1. Uses hit events (reported after the
+    /// impact is solved) rather than begin-touch events, which fire early on speculative contact.
+    /// </summary>
+    private int RacketHitInLastStep()
+    {
+        B2ContactEvents events = b2World_GetContactEvents(world);
+        for (int i = 0; i < events.hitCount; i++)
+        {
+            B2ContactHitEvent e = events.hitEvents[i];
+            for (int side = 0; side < rackets.Length; side++)
+            {
+                if (SameShape(e.shapeIdA, rackets[side].Shape) || SameShape(e.shapeIdB, rackets[side].Shape))
+                {
+                    return side;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static bool SameShape(B2ShapeId a, B2ShapeId b) =>
+        a.index1 == b.index1 && a.world0 == b.world0 && a.generation == b.generation;
 
     public (float X, float Y) Position
     {
@@ -141,8 +348,21 @@ public sealed class BallSimulation : IDisposable
     /// <summary>Angular velocity in rad/s, counter-clockwise positive.</summary>
     public float AngularVelocity => b2Body_GetAngularVelocity(ball);
 
+    /// <summary>True while the ball hangs still in the air waiting for a racket to hit it (see <see cref="Hold"/>).</summary>
+    public bool IsHeld { get; private set; }
+
+    /// <summary>Places the ball at rest in the air without gravity until a racket hits it (a waiting serve).</summary>
+    public void Hold(float x, float y)
+    {
+        Launch(x, y, 0f, 0f, 0f);
+        b2Body_SetGravityScale(ball, 0f);
+        IsHeld = true;
+    }
+
     public void Launch(float x, float y, float speed, float angleDegrees, float spinRadPerSec)
     {
+        b2Body_SetGravityScale(ball, 1f);
+        IsHeld = false;
         float a = angleDegrees * MathF.PI / 180f;
         b2Body_SetTransform(ball, new B2Vec2(x * U, y * U), b2Rot_identity);
         b2Body_SetLinearVelocity(ball, new B2Vec2(speed * MathF.Cos(a) * U, speed * MathF.Sin(a) * U));
@@ -174,8 +394,25 @@ public sealed class BallSimulation : IDisposable
             {
                 ApplyAirForces();
             }
+            if (racketsEnabled)
+            {
+                DriveRackets();
+            }
             b2World_Step(world, TimeStep, SubSteps);
-            DetectBounce(before.Velocity, before.AngularVelocity);
+            if (racketsEnabled && RacketHitInLastStep() >= 0)
+            {
+                if (IsHeld)
+                {
+                    b2Body_SetGravityScale(ball, 1f); // the serve is struck: let it fly
+                    IsHeld = false;
+                }
+                // Recorded like a bounce; the contact point is the ball centre, its X tells the side.
+                bounces.Add(new BounceInfo(Surface.Racket, Position, before.Velocity, before.AngularVelocity, Velocity, AngularVelocity));
+            }
+            else
+            {
+                DetectBounce(before.Velocity, before.AngularVelocity);
+            }
             if (onStep != null)
             {
                 var (x, y) = Position;
@@ -244,7 +481,7 @@ public sealed class BallSimulation : IDisposable
     public void Dispose() => b2DestroyWorld(world);
 }
 
-public enum Surface { Ground, Glass, Net }
+public enum Surface { Ground, Glass, Net, Racket }
 
 public sealed record BounceInfo(
     Surface Surface,
