@@ -214,7 +214,7 @@ public sealed class BallSimulation : IDisposable
         (racket.TargetX, racket.TargetY, racket.TargetAngle, racket.MaxSpeed, racket.FollowTime) = (x, y, angle, maxSpeed, followTime);
     }
 
-    /// <summary>A racket that isn't solid lets the ball pass through it (used for the AI between swings).</summary>
+    /// <summary>A racket that isn't solid lets the ball pass through it.</summary>
     public void SetRacketSolid(int side, bool solid)
     {
         B2ShapeId shape = rackets[side].Shape;
@@ -476,6 +476,44 @@ public sealed class BallSimulation : IDisposable
         {
             bounces.Add(bounce);
         }
+    }
+
+    /// <summary>
+    /// Makes this simulation a copy of <paramref name="other"/>: ball, rackets (pose, velocity, target, stroke,
+    /// solidity), contacts and settings, so it can be run ahead to predict what will happen. Box2D's internal
+    /// contact caches aren't copied, which can make tiny differences right at a contact.
+    /// </summary>
+    public void CopyStateFrom(BallSimulation other)
+    {
+        AirEffects = other.AirEffects;
+        if (racketsEnabled != other.racketsEnabled)
+        {
+            RacketsEnabled = other.racketsEnabled;
+        }
+        CopyBody(other.ball, ball);
+        b2Body_SetGravityScale(ball, b2Body_GetGravityScale(other.ball));
+        IsHeld = other.IsHeld;
+        for (int i = 0; i < rackets.Length; i++)
+        {
+            Racket from = other.rackets[i], to = rackets[i];
+            CopyBody(from.Body, to.Body);
+            (to.TargetX, to.TargetY, to.TargetAngle, to.MaxSpeed, to.FollowTime) =
+                (from.TargetX, from.TargetY, from.TargetAngle, from.MaxSpeed, from.FollowTime);
+            (to.Stroking, to.StrokeVx, to.StrokeVy, to.StrokeW, to.StrokeDecay) =
+                (from.Stroking, from.StrokeVx, from.StrokeVy, from.StrokeW, from.StrokeDecay);
+            B2Filter filter = b2Shape_GetFilter(from.Shape);
+            b2Shape_SetFilter(to.Shape, in filter);
+        }
+        bounces.Clear();
+        bounces.AddRange(other.bounces);
+        accumulator = other.accumulator;
+    }
+
+    private static void CopyBody(B2BodyId from, B2BodyId to)
+    {
+        b2Body_SetTransform(to, b2Body_GetPosition(from), b2Body_GetRotation(from));
+        b2Body_SetLinearVelocity(to, b2Body_GetLinearVelocity(from));
+        b2Body_SetAngularVelocity(to, b2Body_GetAngularVelocity(from));
     }
 
     public void Dispose() => b2DestroyWorld(world);

@@ -94,8 +94,9 @@ public class SimulatorForm : Form
     // so time scale steps, pausing and slow motion never jump.
     private const float TimeEaseSeconds = 0.1f;
     private const float SlowMotionFactor = 0.5f; // holding the mouse button in slow-motion mode halves time
+    private const float LaunchFromStillSeconds = 1f; // X while aiming a stroke: time eases up from 0 over this
     private float timeScale = 1f;
-    private float easeFrom = 1f, easeTo = 1f, easeElapsed = TimeEaseSeconds;
+    private float easeFrom = 1f, easeTo = 1f, easeElapsed = TimeEaseSeconds, easeSeconds = TimeEaseSeconds;
     private bool slowMotionHeld;
 
     private float TargetTimeScale =>
@@ -107,13 +108,48 @@ public class SimulatorForm : Form
         float target = TargetTimeScale;
         if (target != easeTo)
         {
-            (easeFrom, easeTo, easeElapsed) = (timeScale, target, 0f); // start from wherever the last ease got to
+            // Start from wherever the last ease got to.
+            (easeFrom, easeTo, easeElapsed, easeSeconds) = (timeScale, target, 0f, TimeEaseSeconds);
         }
-        easeElapsed = Math.Min(easeElapsed + dt, TimeEaseSeconds);
-        float t = easeElapsed / TimeEaseSeconds;
+        easeElapsed = Math.Min(easeElapsed + dt, easeSeconds);
+        float t = easeElapsed / easeSeconds;
         timeScale = easeFrom + (easeTo - easeFrom) * t * t * (3f - 2f * t);
         return timeScale;
     }
+
+    // Focus: time slows while the ball is within FocusRadius of your racket head. The relative distance
+    // (0 at the racket, 1 at the edge) sets the slow-down linearly, from FocusMinTimeScale up to none.
+    private const float FocusRadius = 1.5f;         // m
+    private const float FocusMinTimeScale = 0.25f;  // time scale factor with the ball at the racket
+
+    /// <summary>Time scale factor for a ball at (<paramref name="dx"/>, <paramref name="dy"/>) m from the racket head.</summary>
+    private static float FocusTimeFactor(float dx, float dy)
+    {
+        float relative = Math.Min(MathF.Sqrt(dx * dx + dy * dy) / FocusRadius, 1f);
+        return FocusMinTimeScale + (1f - FocusMinTimeScale) * relative;
+    }
+
+    /// <summary>Drops time to a standstill and eases it back up to the normal scale over <paramref name="seconds"/>.</summary>
+    private void EaseTimeFromZero(float seconds)
+    {
+        timeScale = 0f;
+        (easeFrom, easeTo, easeElapsed, easeSeconds) = (0f, TargetTimeScale, 0f, seconds);
+    }
+
+    // Launch mode ghost: while a stroke is being set up, a copy of the point is run ahead with that stroke and
+    // replayed (looping, at play speed) as a see-through racket and ball, so you can see what the stroke will do.
+    private const float GhostSeconds = 2f;       // sim seconds predicted
+    private const float GhostLoopPause = 0.4f;   // sim seconds the last frame stays before the replay restarts
+    private const int GhostAlpha = 110;
+    private readonly BallSimulation ghostSim = new();
+    private readonly Rally ghostRally;
+    private readonly List<GhostFrame> ghostFrames = [];
+    private GhostKey? ghostKey; // inputs the ghost was predicted from; recomputed when they change
+    private float ghostTime;    // sim seconds into the replay
+
+    private readonly record struct GhostFrame((float X, float Y) Ball, bool BallHeld, (float X, float Y, float Angle) Racket0);
+
+    private readonly record struct GhostKey(float Speed, float Angle, float SpinRpm, float RacketX, float RacketY, float RacketAngle, bool Air);
     private DragTarget dragTarget;
     private float restTimer;
     private bool showFinalBall; // shot ended at the bounce limit: keep drawing the ball where it stopped
@@ -161,8 +197,8 @@ public class SimulatorForm : Form
 
     // A racket stroke has a lower top speed, and its "spin" is the racket's own rotation (a few hundred rpm);
     // the ball's spin comes from how the racket meets it.
-    private float MaxAimSpeed => state == State.RacketAiming ? Rally.MaxStrokeSpeed : MaxLaunchSpeed;
-    private float MaxAimSpin => state == State.RacketAiming ? Rally.MaxStrokeRotationRpm : MaxSpinRpm;
+    private float MaxAimSpeed => state == State.RacketAiming ? rally.Player.Power : MaxLaunchSpeed;
+    private float MaxAimSpin => state == State.RacketAiming ? rally.Player.Spin : MaxSpinRpm;
     private float AimSpinStep => state == State.RacketAiming ? StrokeRotationStepRpm : SpinStepRpm;
 
     private void AddAimSpin(float rpm) => Aim.SpinRpm = Math.Clamp(Aim.SpinRpm + rpm, -MaxAimSpin, MaxAimSpin);
@@ -178,10 +214,6 @@ public class SimulatorForm : Form
     private float rallyEndTimer;
     private const int PlayTimeScaleIndex = 1; // play mode runs at half speed (TimeScales[1] = 0.5)
     private int timeScaleBeforePlay;
-
-    // What the mouse button does in play: set up a stroke (launch), or slow time while held (slow motion).
-    private readonly Button mouseModeButton;
-    private bool slowMotionMode;
 
     public SimulatorForm()
     {
@@ -214,19 +246,17 @@ public class SimulatorForm : Form
         presetBox.KeyDown += OnPresetKeyDown;
 
         rally = new Rally(sim);
+        AttributesFile attributes = AttributesFile.Load();
+        rally.Player.CopyFrom(attributes.Player);
+        rally.Ai.CopyFrom(attributes.Ai);
+        ghostRally = new Rally(ghostSim);
         playButton = CreatePresetButton("Play");
         playButton.Click += OnPlayClicked;
-        mouseModeButton = CreatePresetButton("");
-        mouseModeButton.Width = 150;
-        mouseModeButton.Visible = false; // play mode only
-        mouseModeButton.Click += OnMouseModeClicked;
-        UpdateMouseModeButton();
 
         Controls.Add(copyPresetButton);
         Controls.Add(presetBox);
         Controls.Add(setPresetButton);
         Controls.Add(playButton);
-        Controls.Add(mouseModeButton);
 
         UpdateLayout();
         LoadLastPreset();
@@ -243,6 +273,9 @@ public class SimulatorForm : Form
         lastFrameTime = clock.Elapsed.TotalSeconds;
         // Windows focuses the first control (the preset box) on startup; start with the keyboard on the simulator.
         ActiveControl = null;
+        // The app opens in play mode (Stop goes to the simulator). Done once the window is visible, because
+        // setting up the serve puts the pointer on the racket.
+        EnterPlay();
     }
 
     protected override void OnResize(EventArgs e)
@@ -268,10 +301,6 @@ public class SimulatorForm : Form
         if (playButton != null)
         {
             playButton.Location = new Point((int)((w - playButton.Width) / 2f), 8);
-            if (mouseModeButton != null)
-            {
-                mouseModeButton.Location = new Point(playButton.Right + 8, 8);
-            }
             int x =(int)(InsetMargin + insetSize + 12f);
             int y = (int)HudTop + 4 * (hudFont.Height + 2) + 4;
             copyPresetButton.Location = new Point(x, y);
@@ -564,27 +593,11 @@ public class SimulatorForm : Form
         ActiveControl = null; // keep Space for serving, not for pressing the button again
     }
 
-    private void OnMouseModeClicked(object? sender, EventArgs e)
-    {
-        slowMotionMode = !slowMotionMode;
-        slowMotionHeld = false;
-        if (state == State.RacketAiming)
-        {
-            CancelRacketAim(); // its arrow and buttons need clicks, which now slow time instead
-        }
-        UpdateMouseModeButton();
-        ActiveControl = null; // keep Space for serving
-    }
-
-    private void UpdateMouseModeButton() =>
-        mouseModeButton.Text = slowMotionMode ? "Click: slow time" : "Click: launch";
-
     private void EnterPlay()
     {
         playMode = true;
         playButton.Text = "Stop";
         copyPresetButton.Visible = presetBox.Visible = setPresetButton.Visible = false;
-        mouseModeButton.Visible = true;
         dragTarget = DragTarget.None;
         Capture = false;
         paused = false;
@@ -592,8 +605,8 @@ public class SimulatorForm : Form
         timeScaleIndex = PlayTimeScaleIndex;
 
         rally.Start();
-        StartRallyPath();
         ReturnToRacket();
+        StartRallyPath(); // freezes play to set up the serve
     }
 
     /// <summary>
@@ -621,9 +634,9 @@ public class SimulatorForm : Form
         {
             ServeStroke serve = lastServe ?? DefaultServe;
             rally.PlacePlayerRacket(serve.X, serve.Y, serve.Tilt); // stays put if that would overlap the ball
-            racketLaunch.Speed = Math.Clamp(serve.Speed, MinLaunchSpeed, Rally.MaxStrokeSpeed);
+            racketLaunch.Speed = Math.Clamp(serve.Speed, MinLaunchSpeed, Math.Max(rally.Player.Power, MinLaunchSpeed));
             racketLaunch.Angle = NormalizeAngle(serve.Angle);
-            racketLaunch.SpinRpm = Math.Clamp(serve.Rotation, -Rally.MaxStrokeRotationRpm, Rally.MaxStrokeRotationRpm);
+            racketLaunch.SpinRpm = Math.Clamp(serve.Rotation, -rally.Player.Spin, rally.Player.Spin);
             rally.PlayerTarget = (sim.GetRacket(0).X, sim.GetRacket(0).Y); // hold the racket still while aiming
         }
         else
@@ -631,12 +644,77 @@ public class SimulatorForm : Form
             var (rx, ry, _) = sim.GetRacket(0);
             rally.PlayerTarget = (rx, ry); // hold the racket still while aiming
             var (bx, by) = sim.Position;
-            racketLaunch.Speed = DefaultStrokeSpeed;
+            racketLaunch.Speed = Math.Min(DefaultStrokeSpeed, rally.Player.Power);
             racketLaunch.Angle = NormalizeAngle(MathF.Round(MathF.Atan2(by - ry, bx - rx) * 180f / MathF.PI));
             racketLaunch.SpinRpm = 0f;
         }
         state = State.RacketAiming;
         Cursor = Cursors.Default;
+        ghostKey = null; // predict afresh from this moment
+        ghostTime = 0f;
+    }
+
+    /// <summary>
+    /// Launch mode: re-predicts the ghost when the stroke or the racket pose has changed, and advances its
+    /// replay by <paramref name="dt"/> real seconds at the play time scale (what the stroke looks like in slow mode).
+    /// </summary>
+    private void UpdateGhost(float dt)
+    {
+        var (rx, ry, ra) = sim.GetRacket(0);
+        var key = new GhostKey(Aim.Speed, Aim.Angle, Aim.SpinRpm, rx, ry, ra, sim.AirEffects);
+        if (key != ghostKey)
+        {
+            PredictGhost();
+            ghostKey = key;
+        }
+        // Replayed as it would play, focus slow-down included (a waiting serve doesn't slow time).
+        float focus = 1f;
+        if (ghostFrames.Count > 0)
+        {
+            GhostFrame f = ghostFrames[Math.Min((int)(ghostTime * 600f), ghostFrames.Count - 1)];
+            focus = f.BallHeld ? 1f : FocusTimeFactor(f.Ball.X - f.Racket0.X, f.Ball.Y - f.Racket0.Y);
+        }
+        ghostTime += dt * TimeScales[timeScaleIndex] * focus;
+        float length = ghostFrames.Count / 600f + GhostLoopPause;
+        if (ghostTime > length)
+        {
+            ghostTime = 0f;
+        }
+    }
+
+    /// <summary>Runs a copy of the point ahead with the aimed stroke, recording every physics step.</summary>
+    private void PredictGhost()
+    {
+        ghostSim.CopyStateFrom(sim);
+        ghostRally.CopyStateFrom(rally);
+        ghostRally.Stroke(Aim.Speed, Aim.Angle, Aim.SpinRpm);
+        ghostFrames.Clear();
+        // The opponent's play isn't shown: the preview ends when the AI's racket reaches the ball.
+        int aiHits = ghostRally.AiHits;
+        void Record(float x, float y)
+        {
+            if (ghostRally.AiHits == aiHits)
+            {
+                ghostFrames.Add(new GhostFrame((x, y), ghostSim.IsHeld, ghostSim.GetRacket(0)));
+            }
+        }
+
+        for (int frame = 0; frame < GhostSeconds * 60f; frame++)
+        {
+            ghostRally.Advance(1f / 60f, Record);
+            var (bx, by) = ghostSim.Position;
+            if (ghostRally.IsOver || ghostRally.AiHits != aiHits || bx < -1f || bx > BallSimulation.CourtLength + 1f || by < -1f)
+            {
+                break;
+            }
+        }
+    }
+
+    /// <summary>X while setting up a stroke: launch it with time starting from a standstill.</summary>
+    private void LaunchFromStill()
+    {
+        Launch();
+        EaseTimeFromZero(LaunchFromStillSeconds);
     }
 
     private void CancelRacketAim()
@@ -652,7 +730,6 @@ public class SimulatorForm : Form
         playMode = false;
         playButton.Text = "Play";
         copyPresetButton.Visible = presetBox.Visible = setPresetButton.Visible = true;
-        mouseModeButton.Visible = false;
         slowMotionHeld = false;
         rally.Stop();
         strokeInProgress = false;
@@ -677,10 +754,32 @@ public class SimulatorForm : Form
         rallyEndTimer = 0f;
         restTimer = 0f;
         state = State.Flying;
+        // Every serve starts in launch mode, frozen with the serve stroke set up (the last serve, or the default).
+        slowMotionHeld = false;
+        strokeInProgress = false; // Rally.Serve has ended any stroke
+        dragTarget = DragTarget.None;
+        Capture = false;
+        BeginRacketAim();
+    }
+
+    /// <summary>
+    /// Launch mode is frozen, but moving the racket costs time: play runs on by <paramref name="simDt"/> game
+    /// seconds with your racket held where it was put (the ball and the AI move on, and the point can end).
+    /// </summary>
+    private void AdvanceFrozenPlay(float simDt)
+    {
+        if (simDt <= 0f)
+        {
+            return;
+        }
+        var (rx, ry, _) = sim.GetRacket(0);
+        rally.PlayerTarget = (rx, ry);
+        StepPlay(simDt, simDt);
     }
 
     private void StepPlay(float dt, float simDt)
     {
+        bool wasOver = rally.IsOver;
         rally.Advance(simDt, AddTrailPoint);
         if (strokeInProgress && !rally.IsStroking)
         {
@@ -701,6 +800,11 @@ public class SimulatorForm : Form
         if (!rally.IsOver && !sim.IsHeld && (IsOffscreen() || HasComeToRest(simDt)))
         {
             rally.End();
+        }
+        if (!wasOver && rally.IsOver && rally.LastPointWinner >= 0)
+        {
+            // The point has just been decided: ping the point text, and the ball's spot on a foul.
+            pingStart = clock.Elapsed.TotalSeconds;
         }
         if (rally.IsOver)
         {
@@ -744,6 +848,13 @@ public class SimulatorForm : Form
         lastFrameTime = now;
 
         float scale = UpdateTimeScale(dt);
+        if (playMode && state != State.RacketAiming && !sim.IsHeld)
+        {
+            // Not eased: it follows the ball's distance, which changes smoothly anyway.
+            var (bx, by) = sim.Position;
+            var (rx, ry, _) = sim.GetRacket(0);
+            scale *= FocusTimeFactor(bx - rx, by - ry);
+        }
         float simDt = dt * scale;
 
         if (playMode)
@@ -752,6 +863,10 @@ public class SimulatorForm : Form
             if (scale > 0f && state != State.RacketAiming)
             {
                 StepPlay(dt, simDt);
+            }
+            if (state == State.RacketAiming)
+            {
+                UpdateGhost(dt);
             }
             Invalidate();
             return;
@@ -853,6 +968,7 @@ public class SimulatorForm : Form
                 case Keys.Escape when racketAiming: CancelRacketAim(); return true;
                 case Keys.Escape: ExitPlay(); return true;
                 case Keys.Space when !racketAiming: Serve(); return true;
+                case Keys.X when racketAiming: LaunchFromStill(); return true;
                 // While aiming a stroke, launch and the vector keys work as in the simulator (no spin keys).
                 case Keys.Space or Keys.Up or Keys.Down or Keys.Left or Keys.Right or Keys.Q or Keys.E when racketAiming: break;
                 case Keys.M or Keys.T or Keys.P: break; // air, time scale and pause work in play mode too
@@ -952,20 +1068,17 @@ public class SimulatorForm : Form
     {
         base.OnMouseDown(e);
         ActiveControl = null; // clicking the court takes focus out of the preset box
-        if (playMode && slowMotionMode)
+        if (playMode && e.Button == MouseButtons.Right)
         {
-            // Slow-motion mode: time eases to half while the button is held; the racket keeps following the mouse.
-            if (e.Button == MouseButtons.Left)
-            {
-                slowMotionHeld = true;
-                Capture = true; // so the release arrives even outside the window
-            }
+            // Holding the right button slows time to half; the racket keeps following the mouse.
+            slowMotionHeld = true;
+            Capture = true; // so the release arrives even outside the window
             return;
         }
         if (playMode && state != State.RacketAiming)
         {
-            // A click in play freezes it to aim a stroke (not during one); while aiming, clicks fall
-            // through to the normal arrow drag and aim buttons below.
+            // A left click activates launch mode: play freezes to set up a stroke (not during one). While
+            // aiming, clicks fall through to the normal racket and arrow drags and aim buttons below.
             if (e.Button == MouseButtons.Left && !strokeInProgress)
             {
                 BeginRacketAim();
@@ -1010,8 +1123,16 @@ public class SimulatorForm : Form
                 case DragTarget.Ball when state == State.RacketAiming:
                 {
                     var (x, y) = ToWorld(e.Location);
+                    var (fromX, fromY, _) = sim.GetRacket(0);
                     // Not onto the ball: the racket stays where it last fitted.
-                    rally.PlacePlayerRacket(x + racketDragOffset.X, y + racketDragOffset.Y, rally.PlayerAngleDegrees);
+                    if (rally.PlacePlayerRacket(x + racketDragOffset.X, y + racketDragOffset.Y, rally.PlayerAngleDegrees))
+                    {
+                        // Moving the racket costs time: play advances by as long as the move would take at
+                        // the player's move speed.
+                        var (toX, toY, _) = sim.GetRacket(0);
+                        float moved = MathF.Sqrt((toX - fromX) * (toX - fromX) + (toY - fromY) * (toY - fromY));
+                        AdvanceFrozenPlay(moved / rally.Player.MoveSpeed);
+                    }
                     break;
                 }
                 case DragTarget.Ball:
@@ -1081,8 +1202,12 @@ public class SimulatorForm : Form
         if (e.Button == MouseButtons.Left)
         {
             dragTarget = DragTarget.None;
+            Capture = slowMotionHeld; // keep it while the right button still holds slow time
+        }
+        else if (e.Button == MouseButtons.Right)
+        {
             slowMotionHeld = false; // time eases back up
-            Capture = false;
+            Capture = dragTarget != DragTarget.None;
         }
     }
 
@@ -1125,7 +1250,9 @@ public class SimulatorForm : Form
             DrawContacts(g);
         }
         DrawRackets(g);
+        DrawGhostBall(g);
         DrawBalls(g, includeAimUi: true);
+        DrawFoulPing(g);
 
         DrawCornerInset(g, LeftInsetRect, worldLeft: 0f, "Left corner");
         DrawCornerInset(g, RightInsetRect, worldLeft: BallSimulation.CourtLength - CornerInsetMeters, "Right corner");
@@ -1133,10 +1260,51 @@ public class SimulatorForm : Form
         if (playMode)
         {
             DrawScore(g);
+            DrawPlayerStats(g);
         }
         else
         {
             DrawHud(g);
+        }
+    }
+
+    /// <summary>Play mode: each player's attributes under their corner inset (you on the left, the AI on the right).</summary>
+    private void DrawPlayerStats(Graphics g)
+    {
+        PlayerAttributes p = rally.Player;
+        AiAttributes ai = rally.Ai;
+        DrawStatsBlock(g, LeftInsetRect, LeftRacketColor, "You",
+        [
+            $"Move speed {p.MoveSpeed:0.#} m/s",
+            $"Power      {p.Power:0.#} m/s",
+            $"Spin       {p.Spin:0} rpm",
+        ]);
+        DrawStatsBlock(g, RightInsetRect, RightRacketColor, "AI",
+        [
+            $"Move speed {ai.MoveSpeed:0.#} m/s",
+            $"Power      {ai.Power:0.#} m/s",
+            $"Spin       {ai.Spin:0} rpm",
+            $"Reaction   {ai.ReactionDelay:0.00} s",
+            $"Accuracy   {ai.Accuracy * 100f:0}%",
+        ]);
+    }
+
+    private void DrawStatsBlock(Graphics g, RectangleF inset, Color titleColor, string title, string[] lines)
+    {
+        if (inset.Width < 40f) // the inset itself isn't drawn this small
+        {
+            return;
+        }
+        float lineHeight = hudFont.GetHeight(g);
+        float x = inset.Left, y = inset.Bottom + 6f;
+        using (var titleBrush = new SolidBrush(titleColor))
+        {
+            g.DrawString(title, hudFont, titleBrush, x, y);
+        }
+        foreach (string line in lines)
+        {
+            y += lineHeight;
+            g.DrawString(line, hudFont, Brushes.Gainsboro, x, y);
         }
     }
 
@@ -1151,11 +1319,13 @@ public class SimulatorForm : Form
 
         bool racketAiming = state == State.RacketAiming;
         string? note = racketAiming
-            ? "Stroke: drag the racket to move it, the arrow [arrows] for speed and direction; rotation [Q/E, buttons], tilt [wheel], swing [Space], cancel [Esc]"
+            ? "Stroke: drag the racket to move it (costs time), the arrow [arrows] for speed and direction; rotation [Q/E, buttons], tilt [wheel], swing [Space], swing from still [X], cancel [Esc]"
             : rally.IsOver && rally.LastPointWinner >= 0
             ? $"Point to {(rally.LastPointWinner == 0 ? "you" : "AI")}: {rally.LastPointReason}"
             : sim.IsHeld
-            ? slowMotionMode ? "Serve: hit the ball (hold the mouse button to slow time)" : "Serve: hit the ball, or click to set up a stroke"
+            ? "Serve: hit the ball, or click to set up a stroke"
+            : !strokeInProgress
+            ? "Click: set up a stroke   Hold right: slow time"
             : null;
         if (note != null)
         {
@@ -1163,7 +1333,52 @@ public class SimulatorForm : Form
                 : !rally.IsOver ? Color.Gray : rally.LastPointWinner == 0 ? Color.LightGreen : Color.Salmon;
             using var brush = new SolidBrush(color);
             SizeF noteSize = g.MeasureString(note, hudFont);
-            g.DrawString(note, hudFont, brush, cx - noteSize.Width / 2f, y + size.Height + 2f);
+            var noteRect = new RectangleF(cx - noteSize.Width / 2f, y + size.Height + 2f, noteSize.Width, noteSize.Height);
+            g.DrawString(note, hudFont, brush, noteRect.Location);
+            if (!racketAiming && rally.IsOver && PingProgress() is float t)
+            {
+                // White ping on the point text: an outline growing out from the text and fading.
+                float grow = 4f + 18f * t;
+                RectangleF ring = RectangleF.Inflate(noteRect, grow, grow * 0.6f);
+                using var pen = new Pen(Color.FromArgb((int)(220 * (1f - t)), Color.White), 2f);
+                g.DrawRectangle(pen, ring.X, ring.Y, ring.Width, ring.Height);
+            }
+        }
+    }
+
+    // Pings when a point is decided: white on the point text, red at the ball on a foul.
+    private const double PingSeconds = 0.8; // real time
+    private double pingStart = double.NegativeInfinity;
+
+    /// <summary>How far through the current ping (0 to 1), or null when none is showing.</summary>
+    private float? PingProgress()
+    {
+        double t = (clock.Elapsed.TotalSeconds - pingStart) / PingSeconds;
+        return t is >= 0 and < 1 && playMode && rally.IsOver && rally.LastPointWinner >= 0 ? (float)t : null;
+    }
+
+    /// <summary>Red ping where the ball was when a point ended on a foul: two rings growing and fading.</summary>
+    private void DrawFoulPing(Graphics g)
+    {
+        if (!rally.LastPointFoul || PingProgress() is not float t)
+        {
+            return;
+        }
+        var (x, y) = rally.LastPointPosition;
+        // A ball that went out is pinged at the edge of the court, where it can be seen.
+        PointF c = ToScreen(Math.Clamp(x, 0f, BallSimulation.CourtLength), Math.Clamp(y, 0f, ViewHeightMeters));
+        using var dot = new SolidBrush(Color.FromArgb((int)(255 * (1f - t)), Color.Red));
+        g.FillEllipse(dot, c.X - 4f, c.Y - 4f, 8f, 8f);
+        foreach (float delay in new[] { 0f, 0.3f })
+        {
+            float ringT = (t - delay) / (1f - delay);
+            if (ringT <= 0f)
+            {
+                continue;
+            }
+            float r = 6f + 40f * ringT;
+            using var pen = new Pen(Color.FromArgb((int)(230 * (1f - ringT)), Color.Red), 2.5f);
+            g.DrawEllipse(pen, c.X - r, c.Y - r, 2f * r, 2f * r);
         }
     }
 
@@ -1177,14 +1392,58 @@ public class SimulatorForm : Form
         // The handle may reach below the ground when the head is low; don't draw that part.
         GraphicsState saved = g.Save();
         g.IntersectClip(new RectangleF(-10000f, -10000f, 20000f, groundY + 10000f));
-        DrawRacket(g, 0, LeftRacketColor);
-        DrawRacket(g, 1, RightRacketColor);
+        DrawFocusCircle(g);
+        if (state == State.RacketAiming && ghostFrames.Count > 0)
+        {
+            // The ghost replay of your racket, under the real rackets (the AI's isn't shown).
+            GhostFrame f = ghostFrames[Math.Min((int)(ghostTime * 600f), ghostFrames.Count - 1)];
+            DrawRacket(g, f.Racket0, Color.FromArgb(GhostAlpha, LeftRacketColor), Color.FromArgb(GhostAlpha, RacketHandleColor));
+        }
+        DrawRacket(g, sim.GetRacket(0), LeftRacketColor, RacketHandleColor);
+        DrawRacket(g, sim.GetRacket(1), RightRacketColor, RacketHandleColor);
         g.Restore(saved);
     }
 
-    private void DrawRacket(Graphics g, int side, Color color)
+    /// <summary>The focus radius around your racket head: faint, and brighter the deeper the ball is inside it.</summary>
+    private void DrawFocusCircle(Graphics g)
     {
-        var (x, y, angle) = sim.GetRacket(side);
+        var (rx, ry, _) = sim.GetRacket(0);
+        var (bx, by) = sim.Position;
+        float inside = sim.IsHeld ? 0f : 1f - Math.Min(MathF.Sqrt((bx - rx) * (bx - rx) + (by - ry) * (by - ry)) / FocusRadius, 1f);
+        PointF c = ToScreen(rx, ry);
+        float r = FocusRadius * pixelsPerMeter;
+        using var pen = new Pen(Color.FromArgb(35 + (int)(120 * inside), Color.White), 1f) { DashStyle = DashStyle.Dash };
+        g.DrawEllipse(pen, c.X - r, c.Y - r, 2f * r, 2f * r);
+    }
+
+    /// <summary>Launch mode ghost: the predicted ball path, faint, and the replayed ball moving along it.</summary>
+    private void DrawGhostBall(Graphics g)
+    {
+        if (state != State.RacketAiming || ghostFrames.Count < 2)
+        {
+            return;
+        }
+        var points = new List<PointF>(ghostFrames.Count / 6 + 2);
+        for (int i = 0; i < ghostFrames.Count; i += 6)
+        {
+            points.Add(ToScreen(ghostFrames[i].Ball.X, ghostFrames[i].Ball.Y));
+        }
+        points.Add(ToScreen(ghostFrames[^1].Ball.X, ghostFrames[^1].Ball.Y));
+        using (var pathPen = new Pen(Color.FromArgb(70, Color.White), 1f) { DashStyle = DashStyle.Dot })
+        {
+            g.DrawLines(pathPen, points.ToArray());
+        }
+
+        GhostFrame f = ghostFrames[Math.Min((int)(ghostTime * 600f), ghostFrames.Count - 1)];
+        PointF c = ToScreen(f.Ball.X, f.Ball.Y);
+        float r = BallDrawRadius;
+        using var brush = new SolidBrush(Color.FromArgb(GhostAlpha, Color.Yellow));
+        g.FillEllipse(brush, c.X - r, c.Y - r, r * 2, r * 2);
+    }
+
+    private void DrawRacket(Graphics g, (float X, float Y, float Angle) pose, Color color, Color handleColor)
+    {
+        var (x, y, angle) = pose;
         PointF c = ToScreen(x, y);
         float dx = MathF.Cos(angle), dy = -MathF.Sin(angle); // head direction on screen
         float half = BallSimulation.RacketHeadLength / 2f * pixelsPerMeter;
@@ -1193,7 +1452,7 @@ public class SimulatorForm : Form
         float handle = BallSimulation.RacketHandleLength * pixelsPerMeter;
         PointF grip = new(bottom.X - dx * handle, bottom.Y - dy * handle);
 
-        using (var handlePen = new Pen(RacketHandleColor, Math.Max(0.026f * pixelsPerMeter, 2f)))
+        using (var handlePen = new Pen(handleColor, Math.Max(0.026f * pixelsPerMeter, 2f)))
         {
             handlePen.StartCap = handlePen.EndCap = LineCap.Round;
             g.DrawLine(handlePen, bottom, grip);
@@ -1383,7 +1642,9 @@ public class SimulatorForm : Form
                 DrawContacts(g);
             }
             DrawRackets(g);
+            DrawGhostBall(g);
             DrawBalls(g, includeAimUi: false);
+            DrawFoulPing(g);
         }
         finally
         {
@@ -1873,7 +2134,7 @@ public class SimulatorForm : Form
             presetBox.Dispose();
             setPresetButton.Dispose();
             playButton.Dispose();
-            mouseModeButton.Dispose();
+                ghostSim.Dispose();
             hudFont.Dispose();
             smallFont.Dispose();
             crossCursor.Dispose();

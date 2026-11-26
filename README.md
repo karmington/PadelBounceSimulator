@@ -41,36 +41,49 @@ The launch arrow's length is to scale: 1 m of arrow = 10 m/s.
 
 ### Play mode (desktop app)
 
-**Play** at the top centre hides the text and starts a rally against a simple AI. **Stop** goes back to the simulator.
+The app opens in play mode: a rally against a simple AI. **Stop** (or **Esc**) goes back to the simulator, and **Play** at the top centre starts playing again.
 
 | Input | Action |
 |---|---|
 | Mouse | Move your racket (left side); move fast to swing hard |
 | Mouse wheel | Tilt the racket: down opens the face (more lift), up closes it |
-| Click | **Click: launch** mode: freeze play and set up a stroke for your racket (see below) |
-| Hold mouse button | **Click: slow time** mode: time eases to half speed while held, back when released |
+| Click | Launch mode: freeze play and set up a stroke for your racket (see below) |
+| Hold right button | Slow time: eases to half speed while held, back when released (the racket keeps following the mouse) |
 | **Space** | New ball (replays the point, no score) |
 | **T** | Time scale (play mode starts at 0.5x) |
 | **Esc** | Back to the simulator |
 
-- The button next to **Stop** switches what the mouse button does: **Click: launch** (set up a stroke) or **Click: slow time** (hold to slow time to half; the racket keeps following the mouse).
+- Each serve starts in launch mode, frozen with the serve stroke already set up (the last serve, or the default). **Esc** drops the setup if you'd rather hit the serve with the mouse.
+- **Focus**: a dashed circle (1.5 m radius) around your racket head. While the ball is inside it, time slows with the ball's relative distance (1 at the edge, 0 at the racket), linearly from normal speed down to 0.25x. It multiplies the other time scales (T, slow time), doesn't apply to a waiting serve, and the ghost preview replays with it. The circle brightens as the ball gets closer.
 - All time changes ease over 0.1 s (smoothstep) instead of jumping: slow motion, the T time scale, pausing, and switching between play and the simulator.
-- A new ball hangs still at waist height (1 m), 15 cm behind your service line, until you hit it (the serve). The score and the reason for each point are shown under the Stop button.
+- A new ball hangs still at waist height (1 m), 15 cm behind your service line, until you hit it (the serve). The score and the reason for each point are shown under the Stop button. When a point is decided, the point text gets a white ping (a fading outline), and if it ended on a foul (own-side bounce, a serve past the service line, back glass before the ground, a volleyed serve, out without bouncing in) a red ping marks where the ball was, also in the corner zooms; a ball that went out is pinged at the edge of the court. Two bounces and out after bouncing in are winners, not fouls.
 - Scoring, after each shot:
   - the first bounce must be in the opponent's half, otherwise the opponent wins the point;
   - two bounces win the point for the attacker (the last hitter);
   - hitting the opponent's back glass before the ground gives the point to the defender;
   - the serve must bounce before it is returned (the AI waits for it); volleying it gives the point to the server;
+  - the serve's first bounce must be in the receiver's service box, between the net and the service line (on the line counts as in); past it is a fault, point to the receiver;
   - leaving the court or stopping: the hitter wins if the shot had already bounced in, otherwise the opponent does.
 - Glass after the bounce, your own glass and the net are all in play.
 - Rackets are Box2D kinematic capsules with the head's real size (30 cm, 38 mm thick). The racket restitution (0.45) is the "apparent" value for a hand-held racket, so your swing, capped at 12 m/s and following the mouse with a slight lag so small flicks give moderate swings, sends a ball at rest away at up to ~17 m/s.
-- The AI works out the face angle and swing speed that send the ball deep into your half. Its racket is only solid while it swings.
-- **Strokes**: clicking freezes play and shows the simulator's launch arrow on your racket, starting at 15 m/s and pointing at the ball. Here the arrow is the racket's velocity (up to 25 m/s), not the ball's, drawn to the same scale as a launch. Set it like a launch: drag the arrowhead or use the arrow keys. Drag the racket itself to move it (within your half, not onto the ball); the wheel tilts it.
-  - **Rotation**: Q/E or the spin buttons add rotation to the stroke, up to 300 rpm in 25 rpm steps (orange = counter-clockwise, cyan = clockwise). The racket turns about its head centre as it moves and slows down with the stroke, so 300 rpm turns it about 150° in all. Turning the face closed or open during the hit steers the ball and gives it spin. The racket keeps the angle it ends at. Swing with **Space** or the ▶ button; **Esc** or the ✕ button above it cancels and play carries on. The − and + buttons above the rotation buttons change the speed by 1 m/s (they work for the simulator's launch too).
+- The AI works out the face angle and swing speed that send the ball deep into your half. Its racket is always physical, so when the ball isn't its to play, above all a serve that hasn't bounced (touching it is a foul: point to the server), it predicts the ball's path to the ground and steps out of it, keeping 15 cm clear. Each time your racket touches the ball, the AI's racket holds still for its reaction time before it starts moving.
+- **Attributes** for both players are read at startup from `%LOCALAPPDATA%\PadelBounceSimulator\attributes.json` (written with the defaults if missing; fields left out keep their defaults):
+
+  | Attribute | You (default) | AI (default) |
+  |---|---|---|
+  | `moveSpeed` (m/s) | Racket top speed following the mouse (12) | Top speed getting into position (9) |
+  | `power` (m/s) | Stroke speed cap (25) | Swing speed cap; its fastest return leaves at 0.65x this (20) |
+  | `spin` (rpm) | Stroke rotation cap (300) | Brushes up the back of the ball for topspin, the face sliding as fast as a racket tip turning at this rate, at most half the swing speed (100) |
+  | `reactionDelay` (s) | | Game time the racket holds still after each touch of your racket on the ball (0.25) |
+  | `accuracy` (0-1) | | Each return is off by up to (1 - accuracy) x 10° in direction and x 20% in pace (0.8) |
+- **Strokes**: clicking freezes play and shows the simulator's launch arrow on your racket, starting at 15 m/s and pointing at the ball. Here the arrow is the racket's velocity (up to 25 m/s), not the ball's, drawn to the same scale as a launch. Set it like a launch: drag the arrowhead or use the arrow keys. Drag the racket itself to move it (within your half, not onto the ball); the wheel tilts it. Moving the racket costs time: play runs on (ball, AI, your racket held still) by the distance moved divided by your move speed, e.g. 1.2 m at 12 m/s advances 0.1 s.
+  - **Rotation**: Q/E or the spin buttons add rotation to the stroke, up to 300 rpm in 25 rpm steps (orange = counter-clockwise, cyan = clockwise). The racket turns about its head centre as it moves and slows down with the stroke, so 300 rpm turns it about 150° in all. Turning the face closed or open during the hit steers the ball and gives it spin. After every stroke the racket snaps back upright (within 1° about 60 ms of game time after the stroke ends). Swing with **Space** or the ▶ button; **Esc** or the ✕ button above it cancels and play carries on. The − and + buttons above the rotation buttons change the speed by 1 m/s (they work for the simulator's launch too).
   - The racket is struck: it moves off at that velocity, holding its angle, and slows down (time constant 0.1 s, so a 12 m/s stroke travels about 1 m). It hits the ball only if its path meets it, and the hit is scored like any other.
   - The mouse doesn't move the racket until the stroke has slowed under 2 m/s (at the head's fastest point, rotation included) (or reached the edge of your half, the glass or the ground). The pointer is then put back on the racket.
   - Because the racket slows from the start, it hits harder the closer it starts to the ball.
   - Strokes have their own vector, so they don't change the simulator's launch.
+  - **Ghost preview**: while you set up a stroke, a copy of the point is run ahead with it and replayed on a loop at play speed: a see-through racket (yours) and ball, with the ball's predicted path dotted. The opponent's play isn't shown: the preview ends when the AI's racket would reach the ball. It updates as you change the stroke or move the racket.
+  - **X** swings from a standstill: time starts at 0 and eases up to the normal play speed over 1 second.
   - **Serves are remembered**: a stroke on a waiting serve is saved (racket position and tilt, stroke speed, angle and rotation) to `%LOCALAPPDATA%\PadelBounceSimulator\last-serve.json`, also across restarts. Clicking on the next waiting serve puts the racket back there with the same arrow, so **Space** repeats it, or adjust it first. Until a serve has been saved (or after deleting the file), the serve starts as a slice that lands in the middle of the opponent's service box: racket 10 cm behind the ball, face open 20°, 11 m/s slightly downwards. Strokes during a rally start at 15 m/s, aimed at the ball.
 
 ### Launch presets
