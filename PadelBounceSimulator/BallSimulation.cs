@@ -399,15 +399,16 @@ public sealed class BallSimulation : IDisposable
                 DriveRackets();
             }
             b2World_Step(world, TimeStep, SubSteps);
-            if (racketsEnabled && RacketHitInLastStep() >= 0)
+            int racketHit = racketsEnabled ? RacketHitInLastStep() : -1;
+            if (racketHit >= 0)
             {
                 if (IsHeld)
                 {
                     b2Body_SetGravityScale(ball, 1f); // the serve is struck: let it fly
                     IsHeld = false;
                 }
-                // Recorded like a bounce; the contact point is the ball centre, its X tells the side.
-                bounces.Add(new BounceInfo(Surface.Racket, Position, before.Velocity, before.AngularVelocity, Velocity, AngularVelocity));
+                // Recorded like a bounce; the contact point is the ball centre, Racket says whose racket it was.
+                bounces.Add(new BounceInfo(Surface.Racket, Position, before.Velocity, before.AngularVelocity, Velocity, AngularVelocity, racketHit));
             }
             else
             {
@@ -422,32 +423,77 @@ public sealed class BallSimulation : IDisposable
         return bounces.Count < maxBounces;
     }
 
+    /// <summary>
+    /// Where the ball in flight would first reach the ground (m from the left glass), with gravity, drag and
+    /// Magnus lift as in the simulation but nothing to hit: past either glass it carries on, so a value beyond
+    /// 0 or <see cref="CourtLength"/> means the ball reaches that glass (or goes over it) before the ground.
+    /// </summary>
+    public float PredictLandingX()
+    {
+        var (x, y) = Position;
+        var (vx, vy) = Velocity;
+        return PredictFlight(x, y, vx, vy, AngularVelocity, AirEffects, probeX: float.NaN, 1f / 300f).LandX;
+    }
+
+    /// <summary>
+    /// A free flight from (x, y) m at (vx, vy) m/s spinning at w rad/s, with the simulation's gravity, drag
+    /// and Magnus lift but nothing to hit: where it first reaches the ground, and its height when it passes
+    /// <paramref name="probeX"/> (NaN if it lands before getting there). <paramref name="dt"/> trades accuracy for speed.
+    /// </summary>
+    public static (float LandX, float YAtProbe) PredictFlight(
+        float x, float y, float vx, float vy, float w, bool airEffects, float probeX, float dt)
+    {
+        const float maxTime = 4f;
+        float yAtProbe = float.NaN;
+        for (float t = 0f; t < maxTime && y > BallRadius; t += dt)
+        {
+            float ax = 0f, ay = -9.81f;
+            if (airEffects)
+            {
+                var (fx, fy) = AirForce(vx, vy, w);
+                ax += fx / BallMass;
+                ay += fy / BallMass;
+            }
+            vx += ax * dt;
+            vy += ay * dt;
+            float nx = x + vx * dt, ny = y + vy * dt;
+            if (float.IsNaN(yAtProbe) && (x - probeX) * (nx - probeX) <= 0f && nx != x)
+            {
+                yAtProbe = y + (ny - y) * (probeX - x) / (nx - x); // crossed the probe line this step
+            }
+            (x, y) = (nx, ny);
+        }
+        return (x, yAtProbe);
+    }
+
+    /// <summary>Drag plus Magnus force (N) on a ball moving at (vx, vy) m/s spinning at w rad/s.</summary>
+    private static (float X, float Y) AirForce(float vx, float vy, float w)
+    {
+        float speed = MathF.Sqrt(vx * vx + vy * vy);
+        if (speed < 0.01f)
+        {
+            return (0f, 0f);
+        }
+        float area = MathF.PI * BallRadius * BallRadius;
+        float q = 0.5f * AirDensity * area * speed * speed; // dynamic pressure * area
+        // Lift coefficient from spin ratio S = r|w|/v, a common fit for felt balls: CL = 1 / (2 + 1/S).
+        float s = BallRadius * MathF.Abs(w) / speed;
+        float cl = s > 1e-4f ? 1f / (2f + 1f / s) : 0f;
+        // Drag opposes velocity; Magnus acts along w x v = w * (-vy, vx).
+        float sign = MathF.Sign(w);
+        return (-q * DragCoefficient * vx / speed + q * cl * sign * -vy / speed,
+                -q * DragCoefficient * vy / speed + q * cl * sign * vx / speed);
+    }
+
     /// <summary>Quadratic drag plus Magnus lift from spin (Box2D has no aerodynamics).</summary>
     private void ApplyAirForces()
     {
         var (vx, vy) = Velocity;
-        float speed = MathF.Sqrt(vx * vx + vy * vy);
-        if (speed < 0.01f)
+        var (fx, fy) = AirForce(vx, vy, AngularVelocity);
+        if (fx != 0f || fy != 0f)
         {
-            return;
+            b2Body_ApplyForceToCenter(ball, new B2Vec2(fx * U, fy * U), true);
         }
-
-        float w = AngularVelocity;
-        float area = MathF.PI * BallRadius * BallRadius;
-        float q = 0.5f * AirDensity * area * speed * speed; // dynamic pressure * area
-
-        // Lift coefficient from spin ratio S = r|w|/v, a common fit for felt balls: CL = 1 / (2 + 1/S).
-        float s = BallRadius * MathF.Abs(w) / speed;
-        float cl = s > 1e-4f ? 1f / (2f + 1f / s) : 0f;
-
-        // Drag opposes velocity; Magnus acts along w x v = w * (-vy, vx).
-        float fx = -q * DragCoefficient * vx / speed;
-        float fy = -q * DragCoefficient * vy / speed;
-        float sign = MathF.Sign(w);
-        fx += q * cl * sign * -vy / speed;
-        fy += q * cl * sign * vx / speed;
-
-        b2Body_ApplyForceToCenter(ball, new B2Vec2(fx * U, fy * U), true);
     }
 
     private void DetectBounce((float X, float Y) vIn, float wIn)
@@ -527,4 +573,5 @@ public sealed record BounceInfo(
     (float X, float Y) VelocityIn,
     float SpinIn,
     (float X, float Y) VelocityOut,
-    float SpinOut);
+    float SpinOut,
+    int Racket = -1); // for a racket contact: whose racket (0 = left, 1 = right)

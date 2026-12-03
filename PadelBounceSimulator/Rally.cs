@@ -30,6 +30,7 @@ public sealed class Rally(BallSimulation sim)
     private const float AiFastestReturnPerPower = 0.65f; // fastest return (horizontal m/s) per m/s of Ai.Power
     private const float AiMaxAimErrorDegrees = 10f;      // at accuracy 0
     private const float AiMaxPaceError = 0.2f;           // at accuracy 0
+    private const float AiMaxPredictionError = 3f;       // m of misjudged landing spot, at prediction accuracy 0
     private const float AiWaitDistance = 0.45f;  // how far behind the ball (along the swing) it waits
     private const float AiSwingDistance = 0.5f;  // starts the swing when the ball is this close in front
     private const float AiReach = 0.10f;         // ball must be within this of the head centre, across the face
@@ -49,6 +50,7 @@ public sealed class Rally(BallSimulation sim)
     // small seeded generator whose state is copied with the rally, so a copy run ahead predicts the same errors.
     private float aiAimError;  // degrees
     private float aiPaceError; // fraction
+    private bool aiJudgedOut;  // the AI has called the player's last shot out, so it won't volley it
     private uint randomState = 0x9E3779B9u;
 
     /// <summary>The player's racket (left). Changes apply straight away.</summary>
@@ -121,6 +123,10 @@ public sealed class Rally(BallSimulation sim)
         serveInPlay = true;
         aiSwingTime = -1f;
         aiReactionTimer = 0f;
+        aiJudgedOut = false;
+        aiShot = AiShot.Undecided;
+        offReceiverGlass = false;
+        lastContactStep = int.MinValue / 2;
         sim.SetRacketSolid(1, true); // the AI racket is always physical (it dodges balls it mustn't touch)
         IsOver = false;
         PlayerHits = AiHits = 0;
@@ -134,8 +140,10 @@ public sealed class Rally(BallSimulation sim)
     {
         (processedBounces, lastHitter, bouncedOnOpponentSide, groundBounces, serveInPlay, aiSwingTime) =
             (other.processedBounces, other.lastHitter, other.bouncedOnOpponentSide, other.groundBounces, other.serveInPlay, other.aiSwingTime);
-        (aiReactionTimer, aiAimError, aiPaceError, randomState) =
-            (other.aiReactionTimer, other.aiAimError, other.aiPaceError, other.randomState);
+        (aiReactionTimer, aiAimError, aiPaceError, randomState, aiJudgedOut) =
+            (other.aiReactionTimer, other.aiAimError, other.aiPaceError, other.randomState, other.aiJudgedOut);
+        (aiShot, aiPlannedLaunch, aiPlanAge) = (other.aiShot, other.aiPlannedLaunch, other.aiPlanAge);
+        (stepCount, lastContactStep, offReceiverGlass) = (other.stepCount, other.lastContactStep, other.offReceiverGlass);
         Player.CopyFrom(other.Player);
         Ai.CopyFrom(other.Ai);
         (PlayerTarget, PlayerAngleDegrees, IsOver, PlayerHits, AiHits) =
@@ -272,6 +280,7 @@ public sealed class Rally(BallSimulation sim)
     private void OnStep(float x, float y)
     {
         stepCallback?.Invoke(x, y);
+        stepCount++;
         aiReactionTimer = Math.Max(0f, aiReactionTimer - 1f / 600f); // one physics step
         UpdateStroke();
         ApplyRules();
@@ -285,7 +294,9 @@ public sealed class Rally(BallSimulation sim)
     /// - hitting the opponent's back glass before the ground loses it (point for the defender);
     /// - the serve must bounce before it is returned; volleying it gives the point to the server;
     /// - the serve's first bounce must be in the receiver's service box (between the net and the service
-    ///   line), else the receiver wins the point.
+    ///   line), else the receiver wins the point;
+    /// - a hit must be on the hitter's own side, not the hitter's second in a row, and of a ball coming towards
+    ///   the hitter (or back out off their own glass), else the opponent wins the point (see <see cref="IllegalContact"/>).
     /// Glass after the bounce, the hitter's own glass and the net are all in play.
     /// </summary>
     private void ApplyRules()
@@ -298,27 +309,48 @@ public sealed class Rally(BallSimulation sim)
             switch (b.Surface)
             {
                 case Surface.Racket:
-                    if (serveInPlay && lastHitter >= 0 && side != lastHitter && !bouncedOnOpponentSide)
+                {
+                    int hitter = b.Racket >= 0 ? b.Racket : side;
+                    if (hitter == lastHitter && stepCount - lastContactStep <= ContactGraceSteps)
+                    {
+                        lastContactStep = stepCount; // still the same hit (a contact can last a few steps)
+                        break;
+                    }
+                    lastContactStep = stepCount;
+                    if (lastHitter >= 0 && IllegalContact(b, hitter, side) is string why)
+                    {
+                        Award(1 - hitter, why, foul: true);
+                        break;
+                    }
+                    if (serveInPlay && lastHitter >= 0 && hitter != lastHitter && !bouncedOnOpponentSide)
                     {
                         Award(lastHitter, "the serve was volleyed before it bounced", foul: true);
                         break;
                     }
-                    if (lastHitter >= 0 && side != lastHitter)
+                    if (lastHitter >= 0 && hitter != lastHitter)
                     {
                         serveInPlay = false; // the receiver has returned the serve
                     }
-                    lastHitter = side;
+                    lastHitter = hitter;
                     bouncedOnOpponentSide = false;
+                    offReceiverGlass = false;
                     groundBounces = 0;
-                    if (side == 1) AiHits++; else PlayerHits++;
-                    if (side == 0)
+                    if (hitter == 1) AiHits++; else PlayerHits++;
+                    if (hitter == 0)
                     {
                         aiReactionTimer = Ai.ReactionDelay; // the AI's reaction starts from the player's contact
                         float miss = 1f - Ai.Accuracy;
                         aiAimError = miss * AiMaxAimErrorDegrees * NextSigned();
                         aiPaceError = miss * AiMaxPaceError * NextSigned();
+                        // Line call: will this go out (past the AI's back glass before the ground)? Judged
+                        // with an error that shrinks with prediction accuracy.
+                        float judgedLanding = sim.PredictLandingX()
+                            + (1f - Ai.PredictionAccuracy) * AiMaxPredictionError * NextSigned();
+                        aiJudgedOut = judgedLanding > BallSimulation.CourtLength;
+                        aiShot = AiShot.Undecided; // the AI picks its reply once the ball reaches its half
                     }
                     break;
+                }
 
                 case Surface.Ground when lastHitter >= 0:
                     groundBounces++;
@@ -348,9 +380,44 @@ public sealed class Rally(BallSimulation sim)
                     {
                         Award(side, "the ball hit the back glass before the ground", foul: true);
                     }
+                    else if (side == 1 - lastHitter)
+                    {
+                        offReceiverGlass = true; // it comes back out off the receiver's glass: still theirs to play
+                    }
                     break;
             }
         }
+    }
+
+    // Contacts by the same racket within this many physics steps (50 ms) count as one hit.
+    private const int ContactGraceSteps = 30;
+    private const float AwaySpeed = 0.5f; // m/s; a ball moving away from the hitter faster than this can't be hit
+    private int stepCount;                // physics steps run, for timing contacts
+    private int lastContactStep = int.MinValue / 2;
+    private bool offReceiverGlass;        // the current shot has come back off the receiver's back glass
+
+    /// <summary>
+    /// Why a new hit by <paramref name="hitter"/> is illegal, or null if it is legal. A hit must be on the
+    /// hitter's own side of the net (rackets can reach over it), must not be the hitter's second hit in a row,
+    /// and the ball must be coming towards the hitter, except a ball coming back out off the hitter's own back
+    /// glass (played as in padel).
+    /// </summary>
+    private string? IllegalContact(BounceInfo b, int hitter, int ballSide)
+    {
+        if (ballSide != hitter)
+        {
+            return "the ball was hit on the opponent's side of the net";
+        }
+        if (hitter == lastHitter)
+        {
+            return "the ball was hit twice";
+        }
+        float away = hitter == 0 ? b.VelocityIn.X : -b.VelocityIn.X; // > 0: moving towards the opponent
+        if (away > AwaySpeed && !offReceiverGlass)
+        {
+            return "the ball was hit while moving away from the hitter";
+        }
+        return null;
     }
 
     /// <summary>
@@ -374,10 +441,20 @@ public sealed class Rally(BallSimulation sim)
         float angle = 80f * MathF.PI / 180f; // ready position: nearly upright, face slightly open
         float speed = Ai.MoveSpeed;
         bool swing = false;
-        // Play the ball once the player has hit it into this half; a serve only after it has bounced.
-        bool aiToPlay = lastHitter == 0 && (!serveInPlay || bouncedOnOpponentSide);
+        // Play the ball once the player has hit it into this half: after it bounces, or as a volley unless it's
+        // the serve or the AI has judged it out (then it steps aside and lets it go).
+        bool aiToPlay = lastHitter == 0 && (bouncedOnOpponentSide || (!serveInPlay && !aiJudgedOut));
         if (!IsOver && aiToPlay && bx > BallSimulation.NetX)
         {
+            if (aiShot == AiShot.Undecided)
+            {
+                // Chosen once per ball, as it comes into this half: a lob now and then if you're at the net.
+                // Against a net player mostly lobs and dipping passes, so it doesn't get a ball at chest height.
+                bool playerAtNet = sim.GetRacket(0).X >= BallSimulation.NetX - AiNetZone;
+                float r = playerAtNet ? (NextSigned() + 1f) / 2f : 1f;
+                aiShot = r < Ai.LobChance ? AiShot.Lob : r < Ai.LobChance + Ai.PassChance ? AiShot.Pass : AiShot.Flat;
+                aiPlanAge = int.MaxValue; // plan afresh
+            }
             var (nx, ny, swingSpeed) = PlanAiShot(bx, by, sim.Velocity);
             angle = MathF.Atan2(-nx, ny); // racket axis (head direction): the face normal turned 90 degrees clockwise
 
@@ -513,29 +590,22 @@ public sealed class Rally(BallSimulation sim)
     }
 
     /// <summary>
-    /// Face normal (pointing at the player's side) and swing speed for a return. First a launch velocity u
-    /// that lands deep on the player's side and clears the net (simple ballistics, aiming short of the
-    /// target because drag is ignored). For a heavy racket moving along its normal n at speed S, a ball
+    /// Face normal (pointing at the player's side) and swing speed for a return. First the launch velocity u
+    /// for the chosen shot (<see cref="PlanLaunch"/>), put off by the aim error drawn for this ball
+    /// (<see cref="AiAttributes.Accuracy"/>). For a heavy racket moving along its normal n at speed S, a ball
     /// arriving with velocity v leaves with u = v + (1 + e)(S - v.n) n, so n must lie along u - v and
-    /// S = |u - v| / (1 + e) + v.n. The fastest return tried grows with <see cref="PlayerAttributes.Power"/>,
-    /// and u is then put off by the aim error drawn for this shot (<see cref="AiAttributes.Accuracy"/>).
+    /// S = |u - v| / (1 + e) + v.n.
     /// </summary>
     private (float Nx, float Ny, float Speed) PlanAiShot(float bx, float by, (float X, float Y) v)
     {
-        const float g = 9.81f, landX = 3.5f, netClearance = 0.8f, slowest = 6f;
-        float fastest = Math.Max(Ai.Power * AiFastestReturnPerPower, slowest);
-        float ux = -12f, uy = 0f;
-        for (float h = fastest; h >= slowest; h -= 1f)
+        // Planning runs a few hundred flight predictions, so it is refreshed every few steps, not every one.
+        if (aiPlanAge >= AiReplanSteps)
         {
-            float t = (bx - landX) / h;
-            ux = -h;
-            uy = (0.5f * g * t * t - by) / t;
-            float tn = (bx - BallSimulation.NetX) / h;
-            if (by + uy * tn - 0.5f * g * tn * tn >= BallSimulation.NetHeight + netClearance)
-            {
-                break; // the fastest return that clears the net
-            }
+            aiPlannedLaunch = LessBrushLift(PlanLaunch(bx, by)); // the brush adds the rest
+            aiPlanAge = 0;
         }
+        aiPlanAge++;
+        var (ux, uy) = aiPlannedLaunch;
 
         // Accuracy: turn the planned launch by the aim error and scale it by the pace error.
         float e = aiAimError * MathF.PI / 180f, pace = 1f + aiPaceError;
@@ -558,6 +628,165 @@ public sealed class Rally(BallSimulation sim)
         return (nx, ny, Math.Clamp(speed, 1f, Ai.Power));
     }
 
+    // Shot planning. Flights are predicted with drag (spin unknown in advance, so none) at this step.
+    private const float PlanStep = 1f / 100f;
+    private const int AiReplanSteps = 6;          // physics steps between plans (100 Hz)
+    private const float AiNetZone = 3f;           // you count as "at the net" within this of it
+    private const float FlatMinLandFromGlass = 1.5f; // flat shots must land at least this far in from your glass
+    private const float FlatMinLandFromNet = 0.5f;
+    private const float LobLandFromGlass = 2f;    // lobs land this far from your glass
+    private const float LobClearance = 1.2f;      // m above your racket head where the lob passes over it
+
+    private const float PassNetWindow = 0.25f;     // a pass crosses the net at most this far above it, aiming at the middle
+    private const float PassMaxHeightAtYou = 0.5f; // and is this low or lower when it reaches your racket's x
+    // The topspin brush lifts the ball off the racket: it leaves with about BrushLift x sqrt(brush speed) of
+    // extra upward speed (m/s; fitted headlessly: ~0.6 m/s at 1.6 m/s of brush, ~1.2 m/s at 4.7 m/s). Shots are
+    // planned as they will really fly, and the racket is asked for that much less upward speed.
+    private const float BrushLift = 0.5f;
+
+    private enum AiShot { Undecided, Flat, Lob, Pass }
+
+    /// <summary>Speed (m/s) the AI's face slides up the ball while swinging (see the swing in <see cref="UpdateAi"/>).</summary>
+    private float AiBrushSpeed => Ai.Spin * 2f * MathF.PI / 60f * BallSimulation.RacketHeadLength / 2f;
+
+    /// <summary>
+    /// The launch to ask of the racket for a ball that should really fly at <paramref name="launch"/>. The brush
+    /// is capped at half the swing speed (as in the swing), estimated from the launch and the incoming ball.
+    /// </summary>
+    private (float X, float Y) LessBrushLift((float X, float Y) launch)
+    {
+        var (vx, vy) = sim.Velocity;
+        float swing = MathF.Sqrt((launch.X - vx) * (launch.X - vx) + (launch.Y - vy) * (launch.Y - vy))
+            / (1f + BallSimulation.RacketApparentRestitution);
+        float brush = Math.Min(AiBrushSpeed, swing / 2f);
+        return (launch.X, launch.Y - BrushLift * MathF.Sqrt(brush));
+    }
+    private AiShot aiShot;                        // chosen once per ball (reset on each of your hits)
+    private (float X, float Y) aiPlannedLaunch;   // ball velocity the AI wants after its hit (before aim error)
+    private int aiPlanAge = int.MaxValue;         // steps since the plan was made
+
+    /// <summary>The launch velocity for the chosen shot from (bx, by), falling back pass → lob → flat when one isn't possible.</summary>
+    private (float X, float Y) PlanLaunch(float bx, float by) => aiShot switch
+    {
+        AiShot.Lob => PlanLob(bx, by) ?? PlanFlat(bx, by),
+        AiShot.Pass => PlanPass(bx, by) ?? PlanLob(bx, by) ?? PlanFlat(bx, by),
+        _ => PlanFlat(bx, by),
+    };
+
+    /// <summary>
+    /// A dipping pass against a net player: the fastest shot that crosses the net low (in the middle of
+    /// <see cref="PassNetWindow"/> above it), is at most <see cref="PassMaxHeightAtYou"/> high when it reaches your
+    /// racket's x (or lands before it), and lands in. Null if none can.
+    /// </summary>
+    private (float X, float Y)? PlanPass(float bx, float by)
+    {
+        float playerX = sim.GetRacket(0).X;
+        float target = BallSimulation.NetHeight + PassNetWindow / 2f;
+        float fastest = Math.Max(Ai.Power * AiFastestReturnPerPower, 5f);
+        for (float h = fastest; h >= 4f; h -= 0.5f)
+        {
+            if (SolveForNetHeight(bx, by, h, target) is not float vy)
+            {
+                continue;
+            }
+            var (land, atYou) = BallSimulation.PredictFlight(bx, by, -h, vy, 0f, sim.AirEffects, playerX, PlanStep);
+            if (land > BallSimulation.NetX - FlatMinLandFromNet)
+            {
+                break; // already too short; slower only lands shorter
+            }
+            if (land >= FlatMinLandFromGlass && (float.IsNaN(atYou) || atYou <= PassMaxHeightAtYou))
+            {
+                return (-h, vy);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Upward launch speed that crosses the net at <paramref name="height"/> with horizontal speed h, or null if out of reach.</summary>
+    private float? SolveForNetHeight(float bx, float by, float h, float height)
+    {
+        // Height at the net rises with the upward launch speed: bisect.
+        float lo = -12f, hi = 15f;
+        if (HeightAtNet(bx, by, -h, hi) < height)
+        {
+            return null; // can't get up to it at this pace
+        }
+        for (int i = 0; i < 14; i++)
+        {
+            float mid = (lo + hi) / 2f;
+            if (HeightAtNet(bx, by, -h, mid) < height) lo = mid; else hi = mid;
+        }
+        return (lo + hi) / 2f;
+    }
+
+    /// <summary>
+    /// The fastest shot (horizontal launch speed up to <see cref="AiFastestReturnPerPower"/> x power) that
+    /// crosses the net in the middle of the <see cref="AiAttributes.NetWindow"/> above it and lands in your half.
+    /// </summary>
+    private (float X, float Y) PlanFlat(float bx, float by)
+    {
+        float target = BallSimulation.NetHeight + Ai.NetWindow / 2f;
+        float fastest = Math.Max(Ai.Power * AiFastestReturnPerPower, 5f);
+        for (float h = fastest; h >= 4f; h -= 0.5f)
+        {
+            if (SolveForNetHeight(bx, by, h, target) is not float vy)
+            {
+                continue;
+            }
+            float land = BallSimulation.PredictFlight(bx, by, -h, vy, 0f, sim.AirEffects, float.NaN, PlanStep).LandX;
+            if (land > BallSimulation.NetX - FlatMinLandFromNet)
+            {
+                break; // already too short; slower only lands shorter
+            }
+            if (land >= FlatMinLandFromGlass)
+            {
+                return (-h, vy); // the fastest that lands in (faster ones were too deep)
+            }
+        }
+        return (-6f, 3f); // nothing fits: a gentle ball back
+    }
+
+    /// <summary>Height (m) at which a ball launched from (bx, by) at (vx, vy) crosses the net; -1 if it lands first.</summary>
+    private float HeightAtNet(float bx, float by, float vx, float vy)
+    {
+        float y = BallSimulation.PredictFlight(bx, by, vx, vy, 0f, sim.AirEffects, BallSimulation.NetX, PlanStep).YAtProbe;
+        return float.IsNaN(y) ? -1f : y;
+    }
+
+    /// <summary>
+    /// A lob landing <see cref="LobLandFromGlass"/> from your glass and passing <see cref="LobClearance"/> above
+    /// your racket head: the flattest launch angle (40-75 degrees) that does both, or null if none can.
+    /// </summary>
+    private (float X, float Y)? PlanLob(float bx, float by)
+    {
+        var (px, py, _) = sim.GetRacket(0);
+        for (float deg = 40f; deg <= 75f; deg += 5f)
+        {
+            float a = deg * MathF.PI / 180f, cos = MathF.Cos(a), sin = MathF.Sin(a);
+            // Further with more speed: bisect the speed for the landing spot.
+            float lo = 3f, hi = 30f;
+            if (LandX(bx, by, -hi * cos, hi * sin) > LobLandFromGlass)
+            {
+                continue; // can't reach that deep at this angle
+            }
+            for (int i = 0; i < 14; i++)
+            {
+                float mid = (lo + hi) / 2f;
+                if (LandX(bx, by, -mid * cos, mid * sin) > LobLandFromGlass) lo = mid; else hi = mid;
+            }
+            float s = (lo + hi) / 2f;
+            float overYou = BallSimulation.PredictFlight(bx, by, -s * cos, s * sin, 0f, sim.AirEffects, px, PlanStep).YAtProbe;
+            if (!float.IsNaN(overYou) && overYou >= py + LobClearance)
+            {
+                return (-s * cos, s * sin);
+            }
+        }
+        return null;
+    }
+
+    private float LandX(float bx, float by, float vx, float vy) =>
+        BallSimulation.PredictFlight(bx, by, vx, vy, 0f, sim.AirEffects, float.NaN, PlanStep).LandX;
+
     /// <summary>Uniform in [-1, 1) from a xorshift generator (deterministic, and copied by <see cref="CopyStateFrom"/>).</summary>
     private float NextSigned()
     {
@@ -567,12 +796,18 @@ public sealed class Rally(BallSimulation sim)
         return (randomState >> 8) / (float)(1 << 24) * 2f - 1f;
     }
 
-    /// <summary>Keeps a racket head in its own half, inside the glass and above the ground.</summary>
+    /// <summary>A racket head may reach this far past the net into the opponent's half (the ball must still be hit on your own side).</summary>
+    public const float OverNetReach = 0.5f;
+
+    /// <summary>
+    /// Keeps a racket head in its own half (or up to <see cref="OverNetReach"/> past the net), inside the glass
+    /// and above the ground. Rackets are kinematic bodies, which never collide with each other or the net.
+    /// </summary>
     public static (float X, float Y) ClampRacketTarget(float x, float y, float angle, int side)
     {
         const float wallGap = 0.15f;
-        float minX = side == 0 ? wallGap : BallSimulation.NetX + wallGap;
-        float maxX = side == 0 ? BallSimulation.NetX - wallGap : BallSimulation.CourtLength - wallGap;
+        float minX = side == 0 ? wallGap : BallSimulation.NetX - OverNetReach;
+        float maxX = side == 0 ? BallSimulation.NetX + OverNetReach : BallSimulation.CourtLength - wallGap;
         float minY = MathF.Abs(MathF.Sin(angle)) * BallSimulation.RacketHeadLength / 2f + BallSimulation.RacketThickness / 2f + 0.01f;
         return (Math.Clamp(x, minX, maxX), Math.Clamp(y, minY, BallSimulation.GlassHeight));
     }

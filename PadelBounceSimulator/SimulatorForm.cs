@@ -8,9 +8,10 @@ public class SimulatorForm : Form
 {
     // RacketAiming: play mode is frozen while the player sets up a stroke for their racket.
     private enum State { Aiming, Flying, RacketAiming }
-    private enum DragTarget { None, Ball, ArrowHead }
-    // Two rows above the launch ball: [- X +] over [spin-ccw > spin-cw]. X (cancel) only for a racket stroke.
-    private enum AimButton { None, Launch, SpinCounterClockwise, SpinClockwise, Cancel, SpeedDown, SpeedUp }
+    // SpeedSlider and SpinSlider are the aim sliders above the launch ball (see AimSliderRect).
+    private enum DragTarget { None, Ball, ArrowHead, SpeedSlider, SpinSlider }
+    // Above the launch ball: the speed slider over the spin slider, over [> X]. X (cancel) only for a racket stroke.
+    private enum AimButton { None, Launch, Cancel }
 
     // Layout (pixels). The whole court is scaled to fit the window; see UpdateLayout.
     private const float HudHeight = 150f;        // room for the Play button, text lines and preset controls at the top
@@ -119,7 +120,7 @@ public class SimulatorForm : Form
 
     // Focus: time slows while the ball is within FocusRadius of your racket head. The relative distance
     // (0 at the racket, 1 at the edge) sets the slow-down linearly, from FocusMinTimeScale up to none.
-    private const float FocusRadius = 1.5f;         // m
+    private const float FocusRadius = 3f;           // m
     private const float FocusMinTimeScale = 0.25f;  // time scale factor with the ball at the racket
 
     /// <summary>Time scale factor for a ball at (<paramref name="dx"/>, <paramref name="dy"/>) m from the racket head.</summary>
@@ -1037,6 +1038,13 @@ public class SimulatorForm : Form
         {
             return DragTarget.None;
         }
+        foreach (DragTarget slider in new[] { DragTarget.SpeedSlider, DragTarget.SpinSlider })
+        {
+            if (RectangleF.Inflate(AimSliderRect(slider), 0f, AimSliderGap / 2f).Contains(mouse))
+            {
+                return slider;
+            }
+        }
 
         // DragTarget.Ball is the arrow's origin: the launch ball, or while aiming a stroke the racket head.
         float grab = GrabRadiusPixels * GrabRadiusPixels;
@@ -1094,6 +1102,10 @@ public class SimulatorForm : Form
         {
             dragTarget = HitTest(e.Location);
             Capture = dragTarget != DragTarget.None;
+            if (dragTarget is DragTarget.SpeedSlider or DragTarget.SpinSlider)
+            {
+                SetAimSlider(dragTarget, e.X); // a click on the track jumps there
+            }
             if (dragTarget == DragTarget.Ball && state == State.RacketAiming)
             {
                 // Keep the grabbed point under the pointer instead of jumping the centre to it.
@@ -1141,6 +1153,9 @@ public class SimulatorForm : Form
                     SetLaunchPosition(x, y);
                     break;
                 }
+                case DragTarget.SpeedSlider or DragTarget.SpinSlider:
+                    SetAimSlider(dragTarget, e.X);
+                    break;
                 case DragTarget.ArrowHead:
                 {
                     var (lx, ly) = LaunchPoint;
@@ -1157,10 +1172,12 @@ public class SimulatorForm : Form
 
             hoverAimButton = dragTarget == DragTarget.None ? HitAimButton(e.Location) : AimButton.None;
             DragTarget hover = dragTarget != DragTarget.None ? dragTarget : HitTest(e.Location);
+            hoverSlider = hover is DragTarget.SpeedSlider or DragTarget.SpinSlider ? hover : DragTarget.None;
             Cursor = hoverAimButton != AimButton.None ? Cursors.Hand : hover switch
             {
                 DragTarget.Ball => Cursors.SizeAll,
                 DragTarget.ArrowHead => crossCursor.Cursor,
+                DragTarget.SpeedSlider or DragTarget.SpinSlider => Cursors.SizeWE,
                 _ => Cursors.Default,
             };
         }
@@ -1286,6 +1303,10 @@ public class SimulatorForm : Form
             $"Spin       {ai.Spin:0} rpm",
             $"Reaction   {ai.ReactionDelay:0.00} s",
             $"Accuracy   {ai.Accuracy * 100f:0}%",
+            $"Reading    {ai.PredictionAccuracy * 100f:0}%",
+            $"Net window {ai.NetWindow * 100f:0} cm",
+            $"Lob chance {ai.LobChance * 100f:0}%",
+            $"Pass chance {ai.PassChance * 100f:0}%",
         ]);
     }
 
@@ -1319,7 +1340,7 @@ public class SimulatorForm : Form
 
         bool racketAiming = state == State.RacketAiming;
         string? note = racketAiming
-            ? "Stroke: drag the racket to move it (costs time), the arrow [arrows] for speed and direction; rotation [Q/E, buttons], tilt [wheel], swing [Space], swing from still [X], cancel [Esc]"
+            ? "Stroke: drag the racket to move it (costs time), the arrow [arrows] for speed and direction; speed and rotation sliders, rotation [Q/E], tilt [wheel], swing [Space], swing from still [X], cancel [Esc]"
             : rally.IsOver && rally.LastPointWinner >= 0
             ? $"Point to {(rally.LastPointWinner == 0 ? "you" : "AI")}: {rally.LastPointReason}"
             : sim.IsHeld
@@ -1580,7 +1601,7 @@ public class SimulatorForm : Form
             {
                 DrawLaunchVector(g, c);
                 // The arc is scaled to the aim's own maximum. For a stroke it is the racket's rotation,
-                // orange counter-clockwise, cyan clockwise (like the spin buttons).
+                // orange counter-clockwise, cyan clockwise (like the spin slider).
                 float arcRpm = Aim.SpinRpm * MaxSpinRpm / MaxAimSpin;
                 DrawSpinArrow(g, c, AimAngularVelocitySign(), arcRpm, 270f);
             }
@@ -1906,28 +1927,91 @@ public class SimulatorForm : Form
         return new RectangleF(c.X - width / 2f, bottom - height, width, height);
     }
 
-    /// <summary>
-    /// The play button with a spin button either side (counter-clockwise left, clockwise right), and above
-    /// them speed down, cancel and speed up.
-    /// </summary>
+    /// <summary>The play button, with the cancel button to its right.</summary>
     private RectangleF AimButtonRect(AimButton button)
     {
         RectangleF play = LaunchButtonRect();
-        const float gap = 4f;
-        float column = button switch
+        if (button == AimButton.Cancel)
         {
-            AimButton.SpinCounterClockwise or AimButton.SpeedDown => -1f,
-            AimButton.SpinClockwise or AimButton.SpeedUp => 1f,
-            _ => 0f,
-        };
-        bool topRow = button is AimButton.Cancel or AimButton.SpeedDown or AimButton.SpeedUp;
-        play.Offset(column * (play.Width + gap), topRow ? -(play.Height + gap) : 0f);
+            play.Offset(play.Width + 4f, 0f);
+        }
         return play;
     }
 
     private AimButton[] VisibleAimButtons() => state == State.RacketAiming
-        ? [AimButton.Launch, AimButton.SpinCounterClockwise, AimButton.SpinClockwise, AimButton.Cancel, AimButton.SpeedDown, AimButton.SpeedUp]
-        : [AimButton.Launch, AimButton.SpinCounterClockwise, AimButton.SpinClockwise, AimButton.SpeedDown, AimButton.SpeedUp];
+        ? [AimButton.Launch, AimButton.Cancel]
+        : [AimButton.Launch];
+
+    // Aim sliders, centred over the play button: speed on top, spin under it.
+    private const float AimSliderWidth = 110f, AimSliderHeight = 12f, AimSliderGap = 4f;
+
+    private RectangleF AimSliderRect(DragTarget slider)
+    {
+        RectangleF play = LaunchButtonRect();
+        float cx = play.X + play.Width / 2f;
+        int rowsUp = slider == DragTarget.SpinSlider ? 1 : 2;
+        float bottom = play.Top - AimSliderGap - (rowsUp - 1) * (AimSliderHeight + AimSliderGap);
+        return new RectangleF(cx - AimSliderWidth / 2f, bottom - AimSliderHeight, AimSliderWidth, AimSliderHeight);
+    }
+
+    /// <summary>The slider's value as a fraction of its track (0 = left end, 1 = right end).</summary>
+    private float AimSliderFraction(DragTarget slider) => slider == DragTarget.SpeedSlider
+        ? (Aim.Speed - MinLaunchSpeed) / Math.Max(MaxAimSpeed - MinLaunchSpeed, 1e-3f)
+        : (Aim.SpinRpm / Math.Max(MaxAimSpin, 1e-3f) + 1f) / 2f;
+
+    /// <summary>
+    /// Sets the slider's value from a pointer x: speed snaps to 0.5 m/s, spin to its key step (negative
+    /// left, positive right: topspin, or counter-clockwise for a stroke).
+    /// </summary>
+    private void SetAimSlider(DragTarget slider, float pointerX)
+    {
+        RectangleF r = AimSliderRect(slider);
+        float f = Math.Clamp((pointerX - r.X) / r.Width, 0f, 1f);
+        if (slider == DragTarget.SpeedSlider)
+        {
+            float speed = MinLaunchSpeed + f * (MaxAimSpeed - MinLaunchSpeed);
+            Aim.Speed = Math.Clamp(MathF.Round(speed * 2f) / 2f, MinLaunchSpeed, MaxAimSpeed);
+        }
+        else
+        {
+            float rpm = (f * 2f - 1f) * MaxAimSpin;
+            Aim.SpinRpm = Math.Clamp(MathF.Round(rpm / AimSpinStep) * AimSpinStep, -MaxAimSpin, MaxAimSpin);
+        }
+    }
+
+    private void DrawAimSliders(Graphics g)
+    {
+        foreach (DragTarget slider in new[] { DragTarget.SpeedSlider, DragTarget.SpinSlider })
+        {
+            RectangleF r = AimSliderRect(slider);
+            bool active = dragTarget == slider || hoverSlider == slider;
+            DrawAimButtonFrame(g, r, active);
+
+            float f = Math.Clamp(AimSliderFraction(slider), 0f, 1f);
+            float thumbX = r.X + f * r.Width;
+            RectangleF bar = RectangleF.Inflate(r, -2f, -3f);
+            if (slider == DragTarget.SpeedSlider)
+            {
+                // Filled from the left.
+                using var fill = new SolidBrush(Color.FromArgb(160, 230, 230, 230));
+                g.FillRectangle(fill, bar.X, bar.Y, Math.Max(thumbX - bar.X, 0f), bar.Height);
+            }
+            else
+            {
+                // Filled from the centre (no spin), coloured like the spin arrow.
+                float mid = r.X + r.Width / 2f;
+                Color color = Aim.SpinRpm > 0.5f ? Color.Orange : Aim.SpinRpm < -0.5f ? Color.Cyan : Color.Gray;
+                using var fill = new SolidBrush(Color.FromArgb(190, color));
+                g.FillRectangle(fill, Math.Min(mid, thumbX), bar.Y, Math.Abs(thumbX - mid), bar.Height);
+                using var centre = new Pen(Color.FromArgb(120, 120, 120), 1f);
+                g.DrawLine(centre, mid, r.Top + 1f, mid, r.Bottom - 1f);
+            }
+            using var thumb = new Pen(Color.White, 3f);
+            g.DrawLine(thumb, thumbX, r.Top - 1f, thumbX, r.Bottom + 1f);
+        }
+    }
+
+    private DragTarget hoverSlider; // slider under the pointer, for highlighting
 
     private void AddAimSpeed(float mps) => Aim.Speed = Math.Clamp(Aim.Speed + mps, MinLaunchSpeed, MaxAimSpeed);
 
@@ -1955,16 +2039,6 @@ public class SimulatorForm : Form
                 hoverAimButton = AimButton.None;
                 Launch();
                 break;
-            case AimButton.SpinClockwise:
-            case AimButton.SpinCounterClockwise:
-                AddAimSpin(SpinStepRpmFor(button));
-                break;
-            case AimButton.SpeedDown:
-                AddAimSpeed(-1f);
-                break;
-            case AimButton.SpeedUp:
-                AddAimSpeed(1f);
-                break;
             case AimButton.Cancel:
                 hoverAimButton = AimButton.None;
                 CancelRacketAim();
@@ -1972,65 +2046,20 @@ public class SimulatorForm : Form
         }
     }
 
-    /// <summary>
-    /// rpm change (topspin positive) for a spin button. Clockwise is topspin for a ball travelling right
-    /// and backspin for one travelling left. For a stroke it is the racket's rotation (counter-clockwise positive).
-    /// </summary>
-    private float SpinStepRpmFor(AimButton button)
-    {
-        if (state == State.RacketAiming)
-        {
-            return button == AimButton.SpinClockwise ? -StrokeRotationStepRpm : StrokeRotationStepRpm;
-        }
-        bool travellingRight = MathF.Cos(Aim.Angle * MathF.PI / 180f) >= 0f;
-        bool clockwise = button == AimButton.SpinClockwise;
-        return clockwise == travellingRight ? SpinStepRpm : -SpinStepRpm;
-    }
-
     private void DrawAimButtons(Graphics g)
     {
+        DrawAimSliders(g);
         DrawLaunchButton(g);
-        foreach (AimButton b in new[] { AimButton.SpinCounterClockwise, AimButton.SpinClockwise })
+        if (state == State.RacketAiming)
         {
-            RectangleF r = AimButtonRect(b);
-            DrawAimButtonFrame(g, r, hoverAimButton == b);
-
-            // Curved arrow in the button's rotation direction, coloured by the spin it adds.
-            const float radius = 5f;
-            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
-            bool clockwise = b == AimButton.SpinClockwise;
-            float sweep = clockwise ? 260f : -260f; // GDI+ sweeps are clockwise-positive
-            float start = 270f - sweep / 2f;
-            using var pen = new Pen(SpinStepRpmFor(b) > 0f ? Color.Orange : Color.Cyan, 1.5f);
-            pen.CustomEndCap = new AdjustableArrowCap(3f, 3f);
-            g.DrawArc(pen, cx - radius, cy - radius, radius * 2f, radius * 2f, start, sweep);
-        }
-
-        // Top row: - and + change the speed, X cancels a stroke. Drawn as strokes so they stay crisp.
-        using var glyphPen = new Pen(Color.White, 2f);
-        foreach (AimButton b in VisibleAimButtons())
-        {
-            if (b is not (AimButton.Cancel or AimButton.SpeedDown or AimButton.SpeedUp))
-            {
-                continue;
-            }
-            RectangleF r = AimButtonRect(b);
-            DrawAimButtonFrame(g, r, hoverAimButton == b);
+            // X cancels a stroke. Drawn as strokes so it stays crisp.
+            RectangleF r = AimButtonRect(AimButton.Cancel);
+            DrawAimButtonFrame(g, r, hoverAimButton == AimButton.Cancel);
             float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
             const float s = 4.5f;
-            if (b == AimButton.Cancel)
-            {
-                glyphPen.Color = Color.Salmon;
-                g.DrawLine(glyphPen, cx - s, cy - s, cx + s, cy + s);
-                g.DrawLine(glyphPen, cx - s, cy + s, cx + s, cy - s);
-                glyphPen.Color = Color.White;
-                continue;
-            }
-            g.DrawLine(glyphPen, cx - s, cy, cx + s, cy);
-            if (b == AimButton.SpeedUp)
-            {
-                g.DrawLine(glyphPen, cx, cy - s, cx, cy + s);
-            }
+            using var glyphPen = new Pen(Color.Salmon, 2f);
+            g.DrawLine(glyphPen, cx - s, cy - s, cx + s, cy + s);
+            g.DrawLine(glyphPen, cx - s, cy + s, cx + s, cy - s);
         }
     }
 
