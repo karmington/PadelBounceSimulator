@@ -80,8 +80,8 @@ public sealed class AiAttributes : PlayerAttributes
     public float PassChance { get; set; }
 
     /// <summary>
-    /// How fast the AI improves: skill gained per rally (point played), from 1 (these stats) up to
-    /// <see cref="MaxSkill"/>. 0.1 reaches 200% after 10 rallies. See <see cref="AtSkill"/>.
+    /// How fast the AI improves: skill gained per rally you win, from 1 (these stats) up to
+    /// <see cref="MaxSkill"/>. 0.05 reaches 200% after 20 rallies. See <see cref="AtSkill"/>.
     /// </summary>
     public float LearnRate { get; set; }
 
@@ -91,7 +91,7 @@ public sealed class AiAttributes : PlayerAttributes
     public static AiAttributes DefaultAi() => new()
     {
         MoveSpeed = 9f, Power = 20f, Spin = 100f, ReactionDelay = 0.25f, Accuracy = 0.8f, PredictionAccuracy = 0.8f,
-        NetWindow = 0.5f, LobChance = 0.35f, PassChance = 0.4f, LearnRate = 0.1f,
+        NetWindow = 0.5f, LobChance = 0.35f, PassChance = 0.4f, LearnRate = 0.05f,
     };
 
     public void CopyFrom(AiAttributes other)

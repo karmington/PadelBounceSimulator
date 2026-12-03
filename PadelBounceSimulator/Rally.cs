@@ -66,12 +66,12 @@ public sealed class Rally(BallSimulation sim)
     public AiAttributes AiBase { get; } = AiAttributes.DefaultAi();
 
     /// <summary>
-    /// The AI's skill: 1 (<see cref="AiBase"/>) at the start of play, up by its learn rate each rally, to
+    /// The AI's skill: 1 (<see cref="AiBase"/>) at the start of play, up by its learn rate for each rally you win, to
     /// <see cref="AiAttributes.MaxSkill"/> (200%).
     /// </summary>
     public float AiSkill { get; private set; } = 1f;
 
-    /// <summary>Rallies (points) played since <see cref="Start"/>.</summary>
+    /// <summary>Rallies (points) the AI has learned from since <see cref="Start"/>: the ones you won.</summary>
     public int RalliesPlayed { get; private set; }
 
     /// <summary>Sets <see cref="Ai"/> from <see cref="AiBase"/> at <paramref name="skill"/> (by default the current skill).</summary>
@@ -98,6 +98,23 @@ public sealed class Rally(BallSimulation sim)
     public int PlayerPoints { get; private set; }
     public int AiPoints { get; private set; }
 
+    /// <summary>Padel score: points (15/30/40, golden point), games and sets.</summary>
+    public PadelScore Score { get; } = new();
+
+    /// <summary>Who serves the current point: 0 = you, 1 = AI. The AI serves first; it switches after every point.</summary>
+    public int Server { get; private set; } = 1;
+
+    /// <summary>Where the ball waits for the serve: 15 cm behind the server's service line, at waist height.</summary>
+    public (float X, float Y) ServePosition => Server == 0 ? (ServeX, ServeY) : (BallSimulation.CourtLength - ServeX, ServeY);
+
+    /// <summary>True while the ball waits for your serve.</summary>
+    public bool PlayerServing => Server == 0 && sim.IsHeld;
+
+    // The AI's serve: the ball hangs this long (game time) before it swings, so you can get ready.
+    private const float AiServeDelay = 0.8f;
+    private const float AiServeLandFromNet = 3.5f; // it aims at the middle of your service box (6.95 m deep)
+    private float aiServeTimer;
+
     /// <summary>Winner of the last point (0 = player, 1 = AI, -1 = none yet) and why it ended.</summary>
     public int LastPointWinner { get; private set; } = -1;
     public string LastPointReason { get; private set; } = "";
@@ -119,10 +136,14 @@ public sealed class Rally(BallSimulation sim)
         sim.PlaceRacket(0, RacketStartFromGlass, RacketStartY, MathF.PI / 2f);
         sim.PlaceRacket(1, BallSimulation.CourtLength - RacketStartFromGlass, RacketStartY, MathF.PI / 2f);
         PlayerPoints = AiPoints = 0;
+        Score.Reset();
+        Server = 1; // the AI serves first
         LastPointWinner = -1;
         LastPointReason = "";
         RalliesPlayed = 0;
         ApplyAiSkill(1f); // a new game: the AI starts at its full stats and improves rally by rally
+        Array.Fill(aiLearnedLift, float.NaN); // and learns its launches afresh
+        Array.Fill(aiLearnedSpin, 0f);
         Serve();
     }
 
@@ -132,10 +153,11 @@ public sealed class Rally(BallSimulation sim)
         sim.RacketsEnabled = false;
     }
 
-    /// <summary>A new ball hangs still behind the left service line until the player serves it.</summary>
+    /// <summary>A new ball hangs still behind the server's service line until it is served (the same server: replaying a point doesn't switch).</summary>
     public void Serve()
     {
-        sim.Hold(ServeX, ServeY);
+        var (sx, sy) = ServePosition;
+        sim.Hold(sx, sy);
         if (IsStroking)
         {
             sim.EndStroke(0); // a new ball: the racket stops where it is
@@ -154,6 +176,58 @@ public sealed class Rally(BallSimulation sim)
         sim.SetRacketSolid(1, true); // the AI racket is always physical (it dodges balls it mustn't touch)
         IsOver = false;
         PlayerHits = AiHits = 0;
+        if (Server == 1)
+        {
+            PrepareAiServe();
+        }
+    }
+
+    /// <summary>
+    /// The AI's serve: it plans a serve into the middle of your service box, with this point's aim error, and
+    /// stands its racket just behind the ball on that swing line; it swings after <see cref="AiServeDelay"/>.
+    /// </summary>
+    private void PrepareAiServe()
+    {
+        aiShot = AiShot.Serve;
+        aiPlanAge = int.MaxValue;
+        aiServeTimer = AiServeDelay;
+        float miss = 1f - Ai.Accuracy;
+        aiAimError = miss * AiMaxAimErrorDegrees * NextSigned();
+        aiPaceError = miss * AiMaxPaceError * NextSigned();
+        var (bx, by) = sim.Position;
+        var (nx, ny, _) = PlanAiShot(bx, by, (0f, 0f));
+        float angle = MathF.Atan2(-nx, ny);
+        var (px, py) = ClampRacketTarget(bx - nx * AiWaitDistance, by - ny * AiWaitDistance, angle, side: 1);
+        sim.PlaceRacket(1, px, py, angle);
+    }
+
+    /// <summary>
+    /// A serve from (bx, by) into your service box: the flattest launch (-5 to 25 degrees) that lands
+    /// <see cref="AiServeLandFromNet"/> short of the net and clears it by 15 cm.
+    /// </summary>
+    private (float X, float Y) PlanServe(float bx, float by)
+    {
+        float target = BallSimulation.NetX - AiServeLandFromNet;
+        for (float deg = -5f; deg <= 25f; deg += 2.5f)
+        {
+            float a = deg * MathF.PI / 180f, cos = MathF.Cos(a), sin = MathF.Sin(a);
+            float lo = 3f, hi = Math.Max(Ai.Power, 4f);
+            if (LandX(bx, by, -hi * cos, hi * sin) > target)
+            {
+                continue; // can't reach that far at this angle
+            }
+            for (int i = 0; i < 14; i++)
+            {
+                float mid = (lo + hi) / 2f;
+                if (LandX(bx, by, -mid * cos, mid * sin) > target) lo = mid; else hi = mid;
+            }
+            float s = (lo + hi) / 2f;
+            if (HeightAtNet(bx, by, -s * cos, s * sin) >= BallSimulation.NetHeight + 0.15f)
+            {
+                return (-s * cos, s * sin);
+            }
+        }
+        return (-8f, 3f); // a gentle ball over
     }
 
     /// <summary>
@@ -167,11 +241,16 @@ public sealed class Rally(BallSimulation sim)
         (aiReactionTimer, aiAimError, aiPaceError, randomState, aiJudgedOut) =
             (other.aiReactionTimer, other.aiAimError, other.aiPaceError, other.randomState, other.aiJudgedOut);
         (aiShot, aiPlannedLaunch, aiPlanAge) = (other.aiShot, other.aiPlannedLaunch, other.aiPlanAge);
+        (aiSwingLaunch, aiLiftUsed) = (other.aiSwingLaunch, other.aiLiftUsed);
+        other.aiLearnedLift.CopyTo(aiLearnedLift, 0);
+        other.aiLearnedSpin.CopyTo(aiLearnedSpin, 0);
         (stepCount, lastContactStep, offReceiverGlass) = (other.stepCount, other.lastContactStep, other.offReceiverGlass);
         Player.CopyFrom(other.Player);
         Ai.CopyFrom(other.Ai);
         AiBase.CopyFrom(other.AiBase);
         (AiSkill, RalliesPlayed) = (other.AiSkill, other.RalliesPlayed);
+        Score.CopyFrom(other.Score);
+        (Server, aiServeTimer) = (other.Server, other.aiServeTimer);
         DirectionalSwing = other.DirectionalSwing;
         (PlayerTarget, PlayerAngleDegrees, IsOver, PlayerHits, AiHits) =
             (other.PlayerTarget, other.PlayerAngleDegrees, other.IsOver, other.PlayerHits, other.AiHits);
@@ -282,8 +361,14 @@ public sealed class Rally(BallSimulation sim)
         }
         IsOver = true;
         if (winner == 0) PlayerPoints++; else AiPoints++;
-        // The AI learns from every rally, won or lost (counted, so 10 x 0.1 is exactly 200%).
-        RalliesPlayed++;
+        Score.PointWon(winner);
+        Server = 1 - Server; // the serve switches after every point
+        // The AI learns only from the rallies you win (counted, so 20 x 0.05 is exactly 200%); losing one
+        // doesn't make it better.
+        if (winner == 0)
+        {
+            RalliesPlayed++;
+        }
         ApplyAiSkill(1f + RalliesPlayed * AiBase.LearnRate);
         LastPointWinner = winner;
         LastPointReason = reason;
@@ -320,6 +405,7 @@ public sealed class Rally(BallSimulation sim)
         stepCallback?.Invoke(x, y);
         stepCount++;
         aiReactionTimer = Math.Max(0f, aiReactionTimer - 1f / 600f); // one physics step
+        aiServeTimer = Math.Max(0f, aiServeTimer - 1f / 600f);
         UpdateStroke();
         ApplyRules();
         UpdateAi();
@@ -374,6 +460,10 @@ public sealed class Rally(BallSimulation sim)
                     offReceiverGlass = false;
                     groundBounces = 0;
                     if (hitter == 1) AiHits++; else PlayerHits++;
+                    if (hitter == 1 && aiShot != AiShot.Undecided)
+                    {
+                        LearnFromAiHit(b); // how the ball really left, for its next shots
+                    }
                     if (hitter == 0)
                     {
                         aiReactionTimer = Ai.ReactionDelay; // the AI's reaction starts from the player's contact
@@ -465,9 +555,10 @@ public sealed class Rally(BallSimulation sim)
     /// </summary>
     private void UpdateAi()
     {
-        if (aiReactionTimer > 0f)
+        bool aiServing = Server == 1 && sim.IsHeld && lastHitter < 0 && !IsOver;
+        if (aiReactionTimer > 0f || (aiServing && aiServeTimer > 0f))
         {
-            // Still reacting to the player's hit: the racket holds where it is (still solid).
+            // Still reacting to the player's hit, or waiting to serve: the racket holds where it is (still solid).
             var (hx, hy, ha) = sim.GetRacket(1);
             aiSwingTime = -1f;
             sim.SetRacketTarget(1, hx, hy, ha, Ai.MoveSpeed);
@@ -481,7 +572,7 @@ public sealed class Rally(BallSimulation sim)
         bool swing = false;
         // Play the ball once the player has hit it into this half: after it bounces, or as a volley unless it's
         // the serve or the AI has judged it out (then it steps aside and lets it go).
-        bool aiToPlay = lastHitter == 0 && (bouncedOnOpponentSide || (!serveInPlay && !aiJudgedOut));
+        bool aiToPlay = aiServing || (lastHitter == 0 && (bouncedOnOpponentSide || (!serveInPlay && !aiJudgedOut)));
         if (!IsOver && aiToPlay && bx > BallSimulation.NetX)
         {
             if (aiShot == AiShot.Undecided)
@@ -648,6 +739,7 @@ public sealed class Rally(BallSimulation sim)
         // Accuracy: turn the planned launch by the aim error and scale it by the pace error.
         float e = aiAimError * MathF.PI / 180f, pace = 1f + aiPaceError;
         (ux, uy) = ((ux * MathF.Cos(e) - uy * MathF.Sin(e)) * pace, (ux * MathF.Sin(e) + uy * MathF.Cos(e)) * pace);
+        aiSwingLaunch = (ux, uy); // what the swing asks for, to compare with how the ball really leaves
 
         float dx = ux - v.X, dy = uy - v.Y;
         float len = MathF.Sqrt(dx * dx + dy * dy);
@@ -666,7 +758,7 @@ public sealed class Rally(BallSimulation sim)
         return (nx, ny, Math.Clamp(speed, 1f, Ai.Power));
     }
 
-    // Shot planning. Flights are predicted with drag (spin unknown in advance, so none) at this step.
+    // Shot planning. Flights are predicted with drag and the spin learned for the shot type, at this step.
     private const float PlanStep = 1f / 100f;
     private const int AiReplanSteps = 6;          // physics steps between plans (100 Hz)
     private const float AiNetZone = 3f;           // you count as "at the net" within this of it
@@ -677,12 +769,36 @@ public sealed class Rally(BallSimulation sim)
 
     private const float PassNetWindow = 0.25f;     // a pass crosses the net at most this far above it, aiming at the middle
     private const float PassMaxHeightAtYou = 0.5f; // and is this low or lower when it reaches your racket's x
-    // The topspin brush lifts the ball off the racket: it leaves with about BrushLift x sqrt(brush speed) of
-    // extra upward speed (m/s; fitted headlessly: ~0.6 m/s at 1.6 m/s of brush, ~1.2 m/s at 4.7 m/s). Shots are
-    // planned as they will really fly, and the racket is asked for that much less upward speed.
+    // The ball leaves the AI's racket climbing faster than the swing asks (the topspin brush, and friction with
+    // the incoming ball and its spin), and keeps some spin, which the plain flight model doesn't know. Both grow
+    // with pace and spin, so the AI learns them from its own hits, per shot type: after each hit it compares the
+    // ball's real upward speed and spin with what it asked for, and moves its estimate this far towards them.
+    // Shots are then planned as they will really fly (with that spin) and the racket is asked for that much
+    // less upward speed. Until a shot type has been played, the lift is guessed as BrushLift x sqrt(brush speed)
+    // (fitted headlessly at default spin) and the spin as none.
     private const float BrushLift = 0.5f;
+    private const float LaunchLearnRate = 0.6f;
+    private readonly float[] aiLearnedLift = [float.NaN, float.NaN, float.NaN, float.NaN, float.NaN]; // m/s, by AiShot; NaN: not yet
+    private readonly float[] aiLearnedSpin = new float[5];                                   // rad/s, by AiShot
+    private (float X, float Y) aiSwingLaunch; // the ball velocity the current swing aims for (aim error included)
 
-    private enum AiShot { Undecided, Flat, Lob, Pass }
+    /// <summary>Spin (rad/s) the AI expects its ball to carry for the current shot type, for planning flights.</summary>
+    private float ExpectedSpin => aiLearnedSpin[(int)aiShot];
+
+    /// <summary>After an AI hit: learn how the ball really left compared with what the swing asked for.</summary>
+    private void LearnFromAiHit(BounceInfo hit)
+    {
+        int shot = (int)aiShot;
+        // The swing asked for aiSwingLaunch, which already had the expected lift taken off: the real lift is
+        // whatever the ball gained on top of it.
+        float lift = hit.VelocityOut.Y - aiSwingLaunch.Y;
+        aiLearnedLift[shot] = float.IsNaN(aiLearnedLift[shot]) ? lift : aiLearnedLift[shot] + LaunchLearnRate * (lift - aiLearnedLift[shot]);
+        aiLearnedSpin[shot] += LaunchLearnRate * (hit.SpinOut - aiLearnedSpin[shot]);
+    }
+
+    private float aiLiftUsed; // the lift taken off the current plan
+
+    private enum AiShot { Undecided, Flat, Lob, Pass, Serve }
 
     /// <summary>Speed (m/s) the AI's face slides up the ball while swinging (see the swing in <see cref="UpdateAi"/>).</summary>
     private float AiBrushSpeed => Ai.Spin * 2f * MathF.PI / 60f * BallSimulation.RacketHeadLength / 2f;
@@ -697,7 +813,9 @@ public sealed class Rally(BallSimulation sim)
         float swing = MathF.Sqrt((launch.X - vx) * (launch.X - vx) + (launch.Y - vy) * (launch.Y - vy))
             / (1f + BallSimulation.RacketApparentRestitution);
         float brush = Math.Min(AiBrushSpeed, swing / 2f);
-        return (launch.X, launch.Y - BrushLift * MathF.Sqrt(brush));
+        float learned = aiLearnedLift[(int)aiShot];
+        aiLiftUsed = float.IsNaN(learned) ? BrushLift * MathF.Sqrt(brush) : learned;
+        return (launch.X, launch.Y - aiLiftUsed);
     }
     private AiShot aiShot;                        // chosen once per ball (reset on each of your hits)
     private (float X, float Y) aiPlannedLaunch;   // ball velocity the AI wants after its hit (before aim error)
@@ -708,6 +826,7 @@ public sealed class Rally(BallSimulation sim)
     {
         AiShot.Lob => PlanLob(bx, by) ?? PlanFlat(bx, by),
         AiShot.Pass => PlanPass(bx, by) ?? PlanLob(bx, by) ?? PlanFlat(bx, by),
+        AiShot.Serve => PlanServe(bx, by),
         _ => PlanFlat(bx, by),
     };
 
@@ -727,7 +846,7 @@ public sealed class Rally(BallSimulation sim)
             {
                 continue;
             }
-            var (land, atYou) = BallSimulation.PredictFlight(bx, by, -h, vy, 0f, sim.AirEffects, playerX, PlanStep);
+            var (land, atYou) = BallSimulation.PredictFlight(bx, by, -h, vy, ExpectedSpin, sim.AirEffects, playerX, PlanStep);
             if (land > BallSimulation.NetX - FlatMinLandFromNet)
             {
                 break; // already too short; slower only lands shorter
@@ -771,23 +890,35 @@ public sealed class Rally(BallSimulation sim)
             {
                 continue;
             }
-            float land = BallSimulation.PredictFlight(bx, by, -h, vy, 0f, sim.AirEffects, float.NaN, PlanStep).LandX;
+            float land = BallSimulation.PredictFlight(bx, by, -h, vy, ExpectedSpin, sim.AirEffects, float.NaN, PlanStep).LandX;
             if (land > BallSimulation.NetX - FlatMinLandFromNet)
             {
                 break; // already too short; slower only lands shorter
             }
-            if (land >= FlatMinLandFromGlass)
+            if (land >= FlatMinLandFromGlass && LandsInIfHitHarder(bx, by, -h, vy))
             {
-                return (-h, vy); // the fastest that lands in (faster ones were too deep)
+                return (-h, vy); // the fastest that lands in, with a margin (faster ones were too deep)
             }
         }
         return (-6f, 3f); // nothing fits: a gentle ball back
     }
 
+    // Safety margin for flat shots: they must still land in if hit this much harder and higher, so the faster
+    // the shot (the more a small error carries), the further from your glass it is aimed.
+    private const float MarginPace = 1.03f, MarginDegrees = 1f;
+
+    private bool LandsInIfHitHarder(float bx, float by, float vx, float vy)
+    {
+        // Clockwise for a ball going left (and counter-clockwise going right) turns it upwards.
+        float a = MarginDegrees * MathF.PI / 180f * MathF.Sign(vx);
+        float hx = (vx * MathF.Cos(a) - vy * MathF.Sin(a)) * MarginPace, hy = (vx * MathF.Sin(a) + vy * MathF.Cos(a)) * MarginPace;
+        return BallSimulation.PredictFlight(bx, by, hx, hy, ExpectedSpin, sim.AirEffects, float.NaN, PlanStep).LandX >= BallSimulation.BallRadius;
+    }
+
     /// <summary>Height (m) at which a ball launched from (bx, by) at (vx, vy) crosses the net; -1 if it lands first.</summary>
     private float HeightAtNet(float bx, float by, float vx, float vy)
     {
-        float y = BallSimulation.PredictFlight(bx, by, vx, vy, 0f, sim.AirEffects, BallSimulation.NetX, PlanStep).YAtProbe;
+        float y = BallSimulation.PredictFlight(bx, by, vx, vy, ExpectedSpin, sim.AirEffects, BallSimulation.NetX, PlanStep).YAtProbe;
         return float.IsNaN(y) ? -1f : y;
     }
 
@@ -813,7 +944,7 @@ public sealed class Rally(BallSimulation sim)
                 if (LandX(bx, by, -mid * cos, mid * sin) > LobLandFromGlass) lo = mid; else hi = mid;
             }
             float s = (lo + hi) / 2f;
-            float overYou = BallSimulation.PredictFlight(bx, by, -s * cos, s * sin, 0f, sim.AirEffects, px, PlanStep).YAtProbe;
+            float overYou = BallSimulation.PredictFlight(bx, by, -s * cos, s * sin, ExpectedSpin, sim.AirEffects, px, PlanStep).YAtProbe;
             if (!float.IsNaN(overYou) && overYou >= py + LobClearance)
             {
                 return (-s * cos, s * sin);
@@ -823,7 +954,7 @@ public sealed class Rally(BallSimulation sim)
     }
 
     private float LandX(float bx, float by, float vx, float vy) =>
-        BallSimulation.PredictFlight(bx, by, vx, vy, 0f, sim.AirEffects, float.NaN, PlanStep).LandX;
+        BallSimulation.PredictFlight(bx, by, vx, vy, ExpectedSpin, sim.AirEffects, float.NaN, PlanStep).LandX;
 
     /// <summary>Uniform in [-1, 1) from a xorshift generator (deterministic, and copied by <see cref="CopyStateFrom"/>).</summary>
     private float NextSigned()
