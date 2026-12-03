@@ -56,8 +56,30 @@ public sealed class Rally(BallSimulation sim)
     /// <summary>The player's racket (left). Changes apply straight away.</summary>
     public PlayerAttributes Player { get; } = PlayerAttributes.DefaultPlayer();
 
-    /// <summary>The AI's racket (right). Changes apply straight away.</summary>
+    /// <summary>The AI's racket (right) as it plays now: <see cref="AiBase"/> at the current <see cref="AiSkill"/>.</summary>
     public AiAttributes Ai { get; } = AiAttributes.DefaultAi();
+
+    /// <summary>
+    /// The AI's stats at skill 1 ("full", the attributes file). Set these (then call <see cref="ApplyAiSkill"/>,
+    /// or <see cref="Start"/>) rather than <see cref="Ai"/>, which is recomputed from them.
+    /// </summary>
+    public AiAttributes AiBase { get; } = AiAttributes.DefaultAi();
+
+    /// <summary>
+    /// The AI's skill: 1 (<see cref="AiBase"/>) at the start of play, up by its learn rate each rally, to
+    /// <see cref="AiAttributes.MaxSkill"/> (200%).
+    /// </summary>
+    public float AiSkill { get; private set; } = 1f;
+
+    /// <summary>Rallies (points) played since <see cref="Start"/>.</summary>
+    public int RalliesPlayed { get; private set; }
+
+    /// <summary>Sets <see cref="Ai"/> from <see cref="AiBase"/> at <paramref name="skill"/> (by default the current skill).</summary>
+    public void ApplyAiSkill(float? skill = null)
+    {
+        AiSkill = Math.Clamp(skill ?? AiSkill, 1f, AiAttributes.MaxSkill);
+        Ai.CopyFrom(AiAttributes.AtSkill(AiBase, AiSkill));
+    }
 
     /// <summary>Where the player wants the left racket's head centre (m), e.g. under the mouse.</summary>
     public (float X, float Y) PlayerTarget { get; set; } = (RacketStartFromGlass, RacketStartY);
@@ -99,6 +121,8 @@ public sealed class Rally(BallSimulation sim)
         PlayerPoints = AiPoints = 0;
         LastPointWinner = -1;
         LastPointReason = "";
+        RalliesPlayed = 0;
+        ApplyAiSkill(1f); // a new game: the AI starts at its full stats and improves rally by rally
         Serve();
     }
 
@@ -146,6 +170,9 @@ public sealed class Rally(BallSimulation sim)
         (stepCount, lastContactStep, offReceiverGlass) = (other.stepCount, other.lastContactStep, other.offReceiverGlass);
         Player.CopyFrom(other.Player);
         Ai.CopyFrom(other.Ai);
+        AiBase.CopyFrom(other.AiBase);
+        (AiSkill, RalliesPlayed) = (other.AiSkill, other.RalliesPlayed);
+        DirectionalSwing = other.DirectionalSwing;
         (PlayerTarget, PlayerAngleDegrees, IsOver, PlayerHits, AiHits) =
             (other.PlayerTarget, other.PlayerAngleDegrees, other.IsOver, other.PlayerHits, other.AiHits);
         (PlayerPoints, AiPoints, LastPointWinner, LastPointReason) =
@@ -255,11 +282,21 @@ public sealed class Rally(BallSimulation sim)
         }
         IsOver = true;
         if (winner == 0) PlayerPoints++; else AiPoints++;
+        // The AI learns from every rally, won or lost (counted, so 10 x 0.1 is exactly 200%).
+        RalliesPlayed++;
+        ApplyAiSkill(1f + RalliesPlayed * AiBase.LearnRate);
         LastPointWinner = winner;
         LastPointReason = reason;
         LastPointFoul = foul;
         LastPointPosition = sim.Position;
     }
+
+    /// <summary>
+    /// Control scheme. Off ("even"): the racket follows the mouse with the same top speed every way. On
+    /// ("directional"): full speed horizontally but only <see cref="PlayerAttributes.VerticalSwing"/> of it
+    /// vertically, on an ellipse between, since a lob needs far less ball speed than a drive.
+    /// </summary>
+    public bool DirectionalSwing { get; set; }
 
     /// <summary>Moves both rackets and advances the simulation by <paramref name="dt"/> seconds.</summary>
     public void Advance(float dt, Action<float, float>? onStep = null)
@@ -268,7 +305,8 @@ public sealed class Rally(BallSimulation sim)
         {
             float angle = PlayerAngleDegrees * MathF.PI / 180f;
             var (px, py) = ClampRacketTarget(PlayerTarget.X, PlayerTarget.Y, angle, side: 0);
-            sim.SetRacketTarget(0, px, py, angle, Player.MoveSpeed, PlayerRacketFollowTime);
+            float maxSpeedY = DirectionalSwing ? Player.MoveSpeed * Player.VerticalSwing : Player.MoveSpeed;
+            sim.SetRacketTarget(0, px, py, angle, Player.MoveSpeed, PlayerRacketFollowTime, maxSpeedY);
         }
 
         // The AI decides every physics step (not every frame), so a fast ball can't skip past its swing window.

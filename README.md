@@ -47,14 +47,18 @@ The app opens in play mode: a rally against a simple AI. **Stop** (or **Esc**) g
 |---|---|
 | Mouse | Move your racket (left side); move fast to swing hard |
 | Mouse wheel | Tilt the racket: down opens the face (more lift), up closes it |
-| Click | Launch mode: freeze play and set up a stroke for your racket (see below) |
+| Click | Launch mode: freeze play and set up a stroke for your racket (see below); on a waiting serve, or during a rally if **L** is on |
 | Hold right button | Slow time: eases to half speed while held, back when released (the racket keeps following the mouse) |
 | **Space** | New ball (replays the point, no score) |
 | **T** | Time scale (play mode starts at 0.5x) |
+| **C** | Control scheme: even (1:1, at start) or directional racket speed (see below) |
+| **F** | Focus (the time-radius slow-down) on or off (off at start) |
+| **L** | Click to launch during a rally on or off (off at start) |
 | **Esc** | Back to the simulator |
 
 - Each serve starts in launch mode, frozen with the serve stroke already set up (the last serve, or the default). **Esc** drops the setup if you'd rather hit the serve with the mouse.
-- **Focus**: a dashed circle (3 m radius) around your racket head. While the ball is inside it, time slows with the ball's relative distance (1 at the edge, 0 at the racket), linearly from normal speed down to 0.25x. It multiplies the other time scales (T, slow time), doesn't apply to a waiting serve, and the ghost preview replays with it. The circle brightens as the ball gets closer.
+- **Focus**: a dashed circle (3 m radius) around your racket head. While the ball is inside it, time slows with the ball's relative distance (1 at the edge, 0 at the racket), linearly from normal speed down to 0.25x. It multiplies the other time scales (T, slow time), doesn't apply to a waiting serve, and the ghost preview replays with it. The circle brightens as the ball gets closer. **F** turns focus off (no slow-down, no circle) and on again; the choice is shown in your stats. Focus is off at every start.
+- **Controls**: the mouse is 1:1 in x and y (one scale for both axes). In the default **even** scheme the racket follows it with the same top speed every way (your `moveSpeed`). Since a lob needs far less ball speed than a drive, **C** switches to the **directional** scheme: full speed horizontally but only `verticalSwing` of it vertically (60%: 12 m/s forward, 7.2 m/s up), on an ellipse between, so lobs are gentler while drives keep their pace. The choice is shown in your stats; every start is in the even scheme. Launch-mode strokes use their own speed either way.
 - All time changes ease over 0.1 s (smoothstep) instead of jumping: slow motion, the T time scale, pausing, and switching between play and the simulator.
 - A new ball hangs still at waist height (1 m), 15 cm behind your service line, until you hit it (the serve). The score and the reason for each point are shown under the Stop button. When a point is decided, the point text gets a white ping (a fading outline), and if it ended on a foul (own-side bounce, a serve past the service line, back glass before the ground, a volleyed serve, out without bouncing in, an illegal hit) a red ping marks where the ball was, also in the corner zooms; a ball that went out is pinged at the edge of the court. Two bounces and out after bouncing in are winners, not fouls.
 - Scoring, after each shot:
@@ -82,12 +86,16 @@ The app opens in play mode: a rally against a simple AI. **Stop** (or **Esc**) g
   | `moveSpeed` (m/s) | Racket top speed following the mouse (12) | Top speed getting into position (9) |
   | `power` (m/s) | Stroke speed cap (25) | Swing speed cap; its fastest flat shot leaves at 0.65x this horizontally (20) |
   | `spin` (rpm) | Stroke rotation cap (300) | Brushes up the back of the ball for topspin, the face sliding as fast as a racket tip turning at this rate, at most half the swing speed (100) |
+  | `verticalSwing` (0.2-1) | Directional controls only: vertical top speed as a fraction of `moveSpeed` (0.6) | |
   | `reactionDelay` (s) | | Game time the racket holds still after each touch of your racket on the ball (0.25) |
   | `accuracy` (0-1) | | Each return is off by up to (1 - accuracy) x 10° in direction and x 20% in pace (0.8) |
   | `predictionAccuracy` (0-1) | | Line calls: on each of your hits it predicts where the ball lands (drag and spin included) and won't volley a ball it judges out (past its back glass before the ground); it steps aside and only plays it if it bounces in. The judged spot is off by up to (1 - predictionAccuracy) x 3 m (0.8) |
   | `netWindow` (m) | | Height of the window above the net its flat shots aim through (0.5) |
   | `lobChance` (0-1) | | Chance of a lob while you're within 3 m of the net (0.35) |
   | `passChance` (0-1) | | Chance of a dipping pass while you're within 3 m of the net; at most 1 - `lobChance`, the rest are flat (0.4) |
+  | `learnRate` (0-1) | | How fast it improves: skill gained per rally (0.1: from 100% to 200% in 10 rallies) |
+
+- **The AI improves as you play.** Its stats in the file are skill 1 ("Full"). Each game (entering play) it starts there, and every rally (point), won or lost, adds `learnRate` to its skill, up to 2 (200%). Each stat scales with the skill in the direction that is better: move speed, power, spin and the lob and pass chances times the skill (the two chances scaled down together if they would add up to more than 1, which happens from about 135% with the defaults); the reaction time divided by it; accuracy and reading with their error divided by it (so 0.8 becomes 0.9 at 200%). The net window doesn't change. The stats under the right corner zoom show its current skill and stats.
 - **Strokes**: clicking freezes play and shows the simulator's launch arrow on your racket, starting at 15 m/s and pointing at the ball. Here the arrow is the racket's velocity (up to 25 m/s), not the ball's, drawn to the same scale as a launch. Set it like a launch: drag the arrowhead or use the arrow keys. Drag the racket itself to move it (within your half, not onto the ball); the wheel tilts it. Moving the racket costs time: play runs on (ball, AI, your racket held still) by the distance moved divided by your move speed, e.g. 1.2 m at 12 m/s advances 0.1 s.
   - **Rotation**: Q/E or the rotation slider add rotation to the stroke, up to 300 rpm in 25 rpm steps (orange = counter-clockwise, to the right of the slider's centre; cyan = clockwise, to the left). The racket turns about its head centre as it moves and slows down with the stroke, so 300 rpm turns it about 150° in all. Turning the face closed or open during the hit steers the ball and gives it spin. After every stroke the racket snaps back upright (within 1° about 60 ms of game time after the stroke ends). Swing with **Space** or the ▶ button; **Esc** or the ✕ button beside it cancels and play carries on.
   - **Sliders** above the ▶ button: speed on top (filled from the left, 0.5 m/s steps, up to your power), rotation below it (centred on zero). Drag them, or click the track to jump there. They work for the simulator's launch too, where the lower slider is the ball's spin (right = topspin).

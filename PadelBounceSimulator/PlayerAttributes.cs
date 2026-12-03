@@ -24,9 +24,16 @@ public class PlayerAttributes
     /// </summary>
     public float Spin { get; set; }
 
-    public static PlayerAttributes DefaultPlayer() => new() { MoveSpeed = 12f, Power = 25f, Spin = 300f };
+    /// <summary>
+    /// Directional control scheme only (<see cref="Rally.DirectionalSwing"/>): the racket's vertical top speed
+    /// as a fraction of <see cref="MoveSpeed"/>, so upward swings (lobs) are gentler than forward ones.
+    /// </summary>
+    public float VerticalSwing { get; set; } = 0.6f;
 
-    public void CopyFrom(PlayerAttributes other) => (MoveSpeed, Power, Spin) = (other.MoveSpeed, other.Power, other.Spin);
+    public static PlayerAttributes DefaultPlayer() => new() { MoveSpeed = 12f, Power = 25f, Spin = 300f, VerticalSwing = 0.6f };
+
+    public void CopyFrom(PlayerAttributes other) =>
+        (MoveSpeed, Power, Spin, VerticalSwing) = (other.MoveSpeed, other.Power, other.Spin, other.VerticalSwing);
 
     /// <summary>Keeps values usable: hand-edited files can hold anything.</summary>
     public virtual void Clamp()
@@ -34,6 +41,7 @@ public class PlayerAttributes
         MoveSpeed = Math.Clamp(MoveSpeed, 0.5f, 50f);
         Power = Math.Clamp(Power, 1f, 50f);
         Spin = Math.Clamp(Spin, 0f, 1000f);
+        VerticalSwing = Math.Clamp(VerticalSwing, 0.2f, 1f);
     }
 }
 
@@ -71,17 +79,55 @@ public sealed class AiAttributes : PlayerAttributes
     /// </summary>
     public float PassChance { get; set; }
 
+    /// <summary>
+    /// How fast the AI improves: skill gained per rally (point played), from 1 (these stats) up to
+    /// <see cref="MaxSkill"/>. 0.1 reaches 200% after 10 rallies. See <see cref="AtSkill"/>.
+    /// </summary>
+    public float LearnRate { get; set; }
+
+    /// <summary>The AI's top skill: 2 = 200% of its stats.</summary>
+    public const float MaxSkill = 2f;
+
     public static AiAttributes DefaultAi() => new()
     {
         MoveSpeed = 9f, Power = 20f, Spin = 100f, ReactionDelay = 0.25f, Accuracy = 0.8f, PredictionAccuracy = 0.8f,
-        NetWindow = 0.5f, LobChance = 0.35f, PassChance = 0.4f,
+        NetWindow = 0.5f, LobChance = 0.35f, PassChance = 0.4f, LearnRate = 0.1f,
     };
 
     public void CopyFrom(AiAttributes other)
     {
         base.CopyFrom(other);
         (ReactionDelay, Accuracy, PredictionAccuracy) = (other.ReactionDelay, other.Accuracy, other.PredictionAccuracy);
-        (NetWindow, LobChance, PassChance) = (other.NetWindow, other.LobChance, other.PassChance);
+        (NetWindow, LobChance, PassChance, LearnRate) = (other.NetWindow, other.LobChance, other.PassChance, other.LearnRate);
+    }
+
+    /// <summary>
+    /// The AI's stats at <paramref name="skill"/> (1 = <paramref name="full"/>, 2 = 200%), each scaled by the
+    /// skill in the direction that is better: move speed, power, spin and the lob and pass chances times the
+    /// skill (the two chances scaled down together if they would add up to more than 1); reaction time divided
+    /// by it; accuracy and reading with their error (1 - value) divided by it, so they near 1 but never pass it.
+    /// The net window (how safe its flat shots are) stays the same.
+    /// </summary>
+    public static AiAttributes AtSkill(AiAttributes full, float skill)
+    {
+        float s = Math.Clamp(skill, 1f, MaxSkill);
+        var at = new AiAttributes();
+        at.CopyFrom(full);
+        at.MoveSpeed = full.MoveSpeed * s;
+        at.Power = full.Power * s;
+        at.Spin = full.Spin * s;
+        at.ReactionDelay = full.ReactionDelay / s;
+        at.Accuracy = 1f - (1f - full.Accuracy) / s;
+        at.PredictionAccuracy = 1f - (1f - full.PredictionAccuracy) / s;
+        at.LobChance = full.LobChance * s;
+        at.PassChance = full.PassChance * s;
+        float tactics = at.LobChance + at.PassChance;
+        if (tactics > 1f)
+        {
+            at.LobChance /= tactics;
+            at.PassChance /= tactics;
+        }
+        return at;
     }
 
     public override void Clamp()
@@ -93,6 +139,7 @@ public sealed class AiAttributes : PlayerAttributes
         NetWindow = Math.Clamp(NetWindow, 0.05f, 3f);
         LobChance = Math.Clamp(LobChance, 0f, 1f);
         PassChance = Math.Clamp(PassChance, 0f, 1f - LobChance);
+        LearnRate = Math.Clamp(LearnRate, 0f, 1f);
     }
 }
 

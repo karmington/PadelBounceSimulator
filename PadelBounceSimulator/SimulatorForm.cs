@@ -249,7 +249,8 @@ public class SimulatorForm : Form
         rally = new Rally(sim);
         AttributesFile attributes = AttributesFile.Load();
         rally.Player.CopyFrom(attributes.Player);
-        rally.Ai.CopyFrom(attributes.Ai);
+        rally.AiBase.CopyFrom(attributes.Ai); // the file's AI stats are skill 1 ("full"); it improves from there
+        rally.ApplyAiSkill(1f);
         ghostRally = new Rally(ghostSim);
         playButton = CreatePresetButton("Play");
         playButton.Click += OnPlayClicked;
@@ -419,6 +420,11 @@ public class SimulatorForm : Form
     private static readonly string LastServePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "PadelBounceSimulator", "last-serve.json");
+
+    // Play toggles. Every start: even (1:1) controls (C, rally.DirectionalSwing off), focus off (F) and no click
+    // to launch during a rally (L); serves always open launch mode.
+    private bool focusEnabled;       // the focus slow-down around your racket (F)
+    private bool clickToLaunchInRally; // a left click during a rally freezes play to set up a stroke (L)
 
     private ServeStroke? lastServe;
 
@@ -673,7 +679,7 @@ public class SimulatorForm : Form
         if (ghostFrames.Count > 0)
         {
             GhostFrame f = ghostFrames[Math.Min((int)(ghostTime * 600f), ghostFrames.Count - 1)];
-            focus = f.BallHeld ? 1f : FocusTimeFactor(f.Ball.X - f.Racket0.X, f.Ball.Y - f.Racket0.Y);
+            focus = f.BallHeld || !focusEnabled ? 1f : FocusTimeFactor(f.Ball.X - f.Racket0.X, f.Ball.Y - f.Racket0.Y);
         }
         ghostTime += dt * TimeScales[timeScaleIndex] * focus;
         float length = ghostFrames.Count / 600f + GhostLoopPause;
@@ -849,7 +855,7 @@ public class SimulatorForm : Form
         lastFrameTime = now;
 
         float scale = UpdateTimeScale(dt);
-        if (playMode && state != State.RacketAiming && !sim.IsHeld)
+        if (playMode && focusEnabled && state != State.RacketAiming && !sim.IsHeld)
         {
             // Not eased: it follows the ball's distance, which changes smoothly anyway.
             var (bx, by) = sim.Position;
@@ -970,6 +976,15 @@ public class SimulatorForm : Form
                 case Keys.Escape: ExitPlay(); return true;
                 case Keys.Space when !racketAiming: Serve(); return true;
                 case Keys.X when racketAiming: LaunchFromStill(); return true;
+                case Keys.F:
+                    focusEnabled = !focusEnabled;
+                    return true;
+                case Keys.L:
+                    clickToLaunchInRally = !clickToLaunchInRally;
+                    return true;
+                case Keys.C:
+                    rally.DirectionalSwing = !rally.DirectionalSwing;
+                    return true;
                 // While aiming a stroke, launch and the vector keys work as in the simulator (no spin keys).
                 case Keys.Space or Keys.Up or Keys.Down or Keys.Left or Keys.Right or Keys.Q or Keys.E when racketAiming: break;
                 case Keys.M or Keys.T or Keys.P: break; // air, time scale and pause work in play mode too
@@ -1085,9 +1100,10 @@ public class SimulatorForm : Form
         }
         if (playMode && state != State.RacketAiming)
         {
-            // A left click activates launch mode: play freezes to set up a stroke (not during one). While
+            // A left click activates launch mode: play freezes to set up a stroke (not during one), on a waiting
+            // serve always, during a rally only if click to launch is on (L). While
             // aiming, clicks fall through to the normal racket and arrow drags and aim buttons below.
-            if (e.Button == MouseButtons.Left && !strokeInProgress)
+            if (e.Button == MouseButtons.Left && !strokeInProgress && (sim.IsHeld || clickToLaunchInRally))
             {
                 BeginRacketAim();
             }
@@ -1295,9 +1311,15 @@ public class SimulatorForm : Form
             $"Move speed {p.MoveSpeed:0.#} m/s",
             $"Power      {p.Power:0.#} m/s",
             $"Spin       {p.Spin:0} rpm",
+            rally.DirectionalSwing
+                ? $"Controls   directional, vertical {p.VerticalSwing * 100f:0}% [C]"
+                : "Controls   even [C]",
+            focusEnabled ? $"Focus      on, {FocusRadius:0.#} m [F]" : "Focus      off [F]",
+            clickToLaunchInRally ? "Rally click launch on [L]" : "Rally click launch off [L]",
         ]);
-        DrawStatsBlock(g, RightInsetRect, RightRacketColor, "AI",
+        DrawStatsBlock(g, RightInsetRect, RightRacketColor, rally.AiSkill <= 1f ? "AI  skill Full" : $"AI  skill {rally.AiSkill * 100f:0}%",
         [
+            $"Learn rate {rally.AiBase.LearnRate * 100f:0}%/rally",
             $"Move speed {ai.MoveSpeed:0.#} m/s",
             $"Power      {ai.Power:0.#} m/s",
             $"Spin       {ai.Spin:0} rpm",
@@ -1346,7 +1368,7 @@ public class SimulatorForm : Form
             : sim.IsHeld
             ? "Serve: hit the ball, or click to set up a stroke"
             : !strokeInProgress
-            ? "Click: set up a stroke   Hold right: slow time"
+            ? clickToLaunchInRally ? "Click: set up a stroke   Hold right: slow time" : "Hold right: slow time"
             : null;
         if (note != null)
         {
@@ -1428,6 +1450,10 @@ public class SimulatorForm : Form
     /// <summary>The focus radius around your racket head: faint, and brighter the deeper the ball is inside it.</summary>
     private void DrawFocusCircle(Graphics g)
     {
+        if (!focusEnabled)
+        {
+            return;
+        }
         var (rx, ry, _) = sim.GetRacket(0);
         var (bx, by) = sim.Position;
         float inside = sim.IsHeld ? 0f : 1f - Math.Min(MathF.Sqrt((bx - rx) * (bx - rx) + (by - ry) * (by - ry)) / FocusRadius, 1f);

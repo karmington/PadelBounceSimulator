@@ -69,6 +69,7 @@ public sealed class BallSimulation : IDisposable
         public B2BodyId Body;
         public B2ShapeId Shape;
         public float TargetX, TargetY, TargetAngle, MaxSpeed;
+        public float MaxSpeedY; // vertical speed cap; MaxSpeed is the horizontal one (equal: the same cap every way)
         public float FollowTime = RacketFollowTime;
         // A stroke: the racket was given a velocity and moves freely (ignoring its target), slowing down.
         public bool Stroking;
@@ -206,12 +207,16 @@ public sealed class BallSimulation : IDisposable
     /// <summary>
     /// Pose the racket moves towards during the following steps, at up to <paramref name="maxSpeed"/> m/s.
     /// Its speed is the remaining distance divided by <paramref name="followTime"/> (s): a longer time makes
-    /// a heavier, laggier racket that needs a longer movement to reach full speed.
+    /// a heavier, laggier racket that needs a longer movement to reach full speed. With
+    /// <paramref name="maxSpeedY"/> the cap depends on direction: <paramref name="maxSpeed"/> horizontally,
+    /// <paramref name="maxSpeedY"/> vertically, and on an ellipse between them.
     /// </summary>
-    public void SetRacketTarget(int side, float x, float y, float angle, float maxSpeed, float followTime = RacketFollowTime)
+    public void SetRacketTarget(int side, float x, float y, float angle, float maxSpeed, float followTime = RacketFollowTime,
+        float? maxSpeedY = null)
     {
         Racket racket = rackets[side];
         (racket.TargetX, racket.TargetY, racket.TargetAngle, racket.MaxSpeed, racket.FollowTime) = (x, y, angle, maxSpeed, followTime);
+        racket.MaxSpeedY = maxSpeedY ?? maxSpeed;
     }
 
     /// <summary>A racket that isn't solid lets the ball pass through it.</summary>
@@ -290,12 +295,13 @@ public sealed class BallSimulation : IDisposable
             B2Vec2 p = b2Body_GetPosition(racket.Body);
             float vx = (racket.TargetX * U - p.X) / racket.FollowTime;
             float vy = (racket.TargetY * U - p.Y) / racket.FollowTime;
-            float speed = MathF.Sqrt(vx * vx + vy * vy);
-            float max = racket.MaxSpeed * U;
-            if (speed > max)
+            // Elliptical cap: (vx / MaxSpeed)^2 + (vy / MaxSpeedY)^2 <= 1 (a circle when the two are equal).
+            float maxX = Math.Max(racket.MaxSpeed, 1e-3f) * U, maxY = Math.Max(racket.MaxSpeedY, 1e-3f) * U;
+            float load = MathF.Sqrt(vx / maxX * (vx / maxX) + vy / maxY * (vy / maxY));
+            if (load > 1f)
             {
-                vx *= max / speed;
-                vy *= max / speed;
+                vx /= load;
+                vy /= load;
             }
             b2Body_SetLinearVelocity(racket.Body, new B2Vec2(vx, vy));
 
@@ -545,6 +551,7 @@ public sealed class BallSimulation : IDisposable
             CopyBody(from.Body, to.Body);
             (to.TargetX, to.TargetY, to.TargetAngle, to.MaxSpeed, to.FollowTime) =
                 (from.TargetX, from.TargetY, from.TargetAngle, from.MaxSpeed, from.FollowTime);
+            to.MaxSpeedY = from.MaxSpeedY;
             (to.Stroking, to.StrokeVx, to.StrokeVy, to.StrokeW, to.StrokeDecay) =
                 (from.Stroking, from.StrokeVx, from.StrokeVy, from.StrokeW, from.StrokeDecay);
             B2Filter filter = b2Shape_GetFilter(from.Shape);
